@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BetterConnect · Nuclide Research |||</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="stylesheet" href="/studio.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="brand-cluster">
+        <img class="brand-icon" src="/icon.svg" alt="BetterConnect icon" width="28" height="28">
+        <div class="brand-copy">
+          <span class="brand-app">BetterConnect</span>
+          <span class="brand-dot" aria-hidden="true">·</span>
+          <span class="brand-org">Nuclide Research <span class="triad-bars"><span class="bar-b">|</span><span class="bar-w">|</span><span class="bar-p">|</span></span></span>
+        </div>
+      </div>
+
+      <nav class="ready-strip" aria-label="Broadcast readiness">
+        <span id="pill-source" class="ready-pill">1 · Pick Source</span>
+        <span id="pill-key" class="ready-pill">2 · Stream Key</span>
+        <span id="pill-yt" class="ready-pill">3 · YouTube TLS</span>
+      </nav>
+
+      <div class="header-status">
+        <span id="pill-rec" class="status-pill status-rec hidden">REC 00:00</span>
+        <span id="pill-state" class="status-pill status-standby">
+          <span class="status-dot"></span>
+          <span id="pill-state-text">STANDBY</span>
+        </span>
+      </div>
+    </div>
+  </header>
+
+  <main class="studio-shell">
+    <div class="golden-stage">
+      <!-- LEFT MAIN STAGE (31fr): Live Monitor + Determined Analytics Telemetry Dock -->
+      <section class="stage-col" aria-label="Live broadcast stage">
+        <div class="monitor-frame" id="monitor-frame">
+          <img id="monitor-img" class="monitor-img" alt="BetterConnect live broadcast monitor">
+          <div class="monitor-hud-top">
+            <div class="glass-pill" id="hud-spec">
+              <span class="glass-dot" id="hud-dot"></span>
+              <span id="hud-spec-text">1920x1080 · 30 FPS</span>
+            </div>
+            <div class="glass-pill" id="hud-source-pill">
+              <span id="hud-source-text">Obsidian Standby Canvas</span>
+            </div>
+          </div>
+          <div class="monitor-hud-bottom">
+            <div class="glass-pill glass-pill-pink hidden" id="hud-shield-pill">PRIVACY SHIELD ACTIVE · F12 TO RESUME</div>
+            <div class="glass-pill hidden" id="hud-uptime-pill">ON AIR · 00:00:00</div>
+          </div>
+        </div>
+
+        <div class="card dock-card">
+          <div class="dock-head">
+            <div class="dock-title-wrap">
+              <div class="hero-triad-rule" aria-hidden="true"><span></span><span></span><span></span></div>
+              <h2 class="dock-title">Broadcast Telemetry</h2>
+            </div>
+            <div class="dock-legend">
+              <span class="leg-item"><span class="leg-swatch leg-ok"></span>FPS</span>
+              <span class="leg-item"><span class="leg-swatch leg-blue"></span>Bitrate</span>
+              <span class="leg-item"><span class="leg-swatch leg-pink"></span>Audio</span>
+              <span id="dock-proto-tag" class="mono-tag">IDLE</span>
+            </div>
+          </div>
+
+          <div class="kpi-row">
+            <div class="scale-pill blue">
+              <div class="scale-pill-top">
+                <span class="scale-pill-val" id="kpi-fps">0</span>
+                <span class="scale-pill-tag">FPS</span>
+              </div>
+              <span class="scale-pill-desc" id="kpi-fps-sub">Target 30 · 0 drop</span>
+            </div>
+            <div class="scale-pill silver">
+              <div class="scale-pill-top">
+                <span class="scale-pill-val" id="kpi-kbps">0</span>
+                <span class="scale-pill-tag">KBPS</span>
+              </div>
+              <span class="scale-pill-desc" id="kpi-kbps-sub">Target 6000 CBR</span>
+            </div>
+            <div class="scale-pill ok">
+              <div class="scale-pill-top">
+                <span class="scale-pill-val" id="kpi-rtt">--</span>
+                <span class="scale-pill-tag">YT RTT</span>
+              </div>
+              <span class="scale-pill-desc" id="kpi-rtt-sub">Primary + Backup</span>
+            </div>
+            <div class="scale-pill pink">
+              <div class="scale-pill-top">
+                <span class="scale-pill-val" id="kpi-audio">-60</span>
+                <span class="scale-pill-tag">dB</span>
+              </div>
+              <span class="scale-pill-desc" id="kpi-audio-sub">48 kHz AAC-LC</span>
+            </div>
+          </div>
+
+          <div class="spark-wrap">
+            <canvas id="telemetry-chart" class="spark-canvas" width="760" height="108"></canvas>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT STUDIO RAIL (19fr): Persistent Action Trio + Rule-of-3 Segmented Panels -->
+      <aside class="rail-col" aria-label="Broadcast controls">
+        <div class="card action-hero-card">
+          <div class="action-trio">
+            <button id="btn-go-live" class="btn-pill btn-primary" type="button">Go Live</button>
+            <button id="btn-shield" class="btn-pill btn-pink" type="button">Shield · F12</button>
+            <button id="btn-pick-window" class="btn-pill btn-ghost" type="button">Pick Window</button>
+          </div>
+          <div class="rail-subrow">
+            <div class="seg-control" role="tablist" aria-label="Studio sections">
+              <button class="seg-btn" role="tab" data-tab="connect" aria-selected="true" type="button">Connect</button>
+              <button class="seg-btn" role="tab" data-tab="studio" aria-selected="false" type="button">Studio</button>
+              <button class="seg-btn" role="tab" data-tab="cpm" aria-selected="false" type="button">CP/M</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 1: CONNECT -->
+        <section id="tab-connect" class="card panel-body" role="tabpanel">
+          <div class="section-head">
+            <h3 class="section-title">YouTube Dual-Path Ingest</h3>
+            <div class="mini-actions">
+              <button id="btn-probe" class="chip-btn" type="button">Test RTT</button>
+              <button id="btn-open-yt" class="chip-btn" type="button">YouTube Studio</button>
+            </div>
+          </div>
+
+          <div class="pop-grid">
+            <div class="pop-tile" id="pop-rtmps-pri">
+              <div class="pop-top"><span class="pop-name">RTMPS Primary</span><span class="pop-rtt" id="rtt-rp">--</span></div>
+              <div class="pop-bar"><div class="pop-fill" id="bar-rp"></div></div>
+              <span class="pop-host">a.rtmps.youtube.com</span>
+            </div>
+            <div class="pop-tile" id="pop-rtmps-bak">
+              <div class="pop-top"><span class="pop-name">RTMPS Backup</span><span class="pop-rtt" id="rtt-rb">--</span></div>
+              <div class="pop-bar"><div class="pop-fill" id="bar-rb"></div></div>
+              <span class="pop-host">b.rtmps.youtube.com</span>
+            </div>
+            <div class="pop-tile" id="pop-hls-pri">
+              <div class="pop-top"><span class="pop-name">HLS Primary</span><span class="pop-rtt" id="rtt-hp">--</span></div>
+              <div class="pop-bar"><div class="pop-fill" id="bar-hp"></div></div>
+              <span class="pop-host">a.upload.youtube.com · copy=0</span>
+            </div>
+            <div class="pop-tile" id="pop-hls-bak">
+              <div class="pop-top"><span class="pop-name">HLS Backup</span><span class="pop-rtt" id="rtt-hb">--</span></div>
+              <div class="pop-bar"><div class="pop-fill" id="bar-hb"></div></div>
+              <span class="pop-host">b.upload.youtube.com · copy=1</span>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <div class="field-row-head">
+              <span class="field-label">Transport Protocol</span>
+              <span class="field-hint" id="preflight-advice">Probing YouTube POPs...</span>
+            </div>
+            <div class="pill-choice-row" id="proto-choices">
+              <button class="choice-pill active" data-proto="rtmps" type="button">RTMPS Dual</button>
+              <button class="choice-pill" data-proto="hls" type="button">HLS PUT Dual</button>
+              <button class="choice-pill" data-proto="dual" type="button">Hybrid Dual</button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <div class="field-row-head">
+              <span class="field-label">CBR Video Bitrate</span>
+              <span class="field-hint">Closed GOP · 2.00s IDR</span>
+            </div>
+            <div class="pill-choice-row" id="bitrate-choices">
+              <button class="choice-pill" data-kbps="4500" type="button">4500 kbps</button>
+              <button class="choice-pill active" data-kbps="6000" type="button">6000 kbps</button>
+              <button class="choice-pill" data-kbps="8000" type="button">8000 kbps</button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <div class="field-row-head">
+              <span class="field-label">YouTube Stream Key Vault (0600)</span>
+              <span class="field-hint mono-val" id="vault-status-text">Not Set</span>
+            </div>
+            <div class="input-action-row">
+              <input id="input-key" class="studio-input" type="password" autocomplete="off" placeholder="Paste YouTube Stream Key (never shown or logged)">
+              <button id="btn-save-key" class="btn-pill btn-subtle-sm" type="button">Save 0600</button>
+            </div>
+          </div>
+
+          <div class="footer-action-row">
+            <button id="btn-rec" class="btn-pill btn-subtle-sm" type="button">Record Local .ts</button>
+            <button id="btn-failover" class="btn-pill btn-subtle-sm" type="button">Failover Probe</button>
+          </div>
+        </section>
+
+        <!-- TAB 2: STUDIO -->
+        <section id="tab-studio" class="card panel-body hidden" role="tabpanel">
+          <div class="section-head">
+            <h3 class="section-title">Audio Mixer &amp; Camera Studio</h3>
+            <div class="mini-actions">
+              <button id="btn-preset-all" class="chip-btn" type="button">All On</button>
+              <button id="btn-preset-voice" class="chip-btn" type="button">Voice</button>
+              <button id="btn-preset-silent" class="chip-btn" type="button">Silent</button>
+            </div>
+          </div>
+
+          <div class="mixer-channel">
+            <div class="ch-head">
+              <label class="ch-toggle">
+                <input id="chk-mic" type="checkbox" checked>
+                <span class="ch-name">Microphone</span>
+              </label>
+              <span class="mono-val" id="lbl-mic-gain">100%</span>
+            </div>
+            <input id="rng-mic-gain" class="studio-range" type="range" min="0" max="150" value="100">
+          </div>
+
+          <div class="mixer-channel">
+            <div class="ch-head">
+              <label class="ch-toggle">
+                <input id="chk-desk" type="checkbox" checked>
+                <span class="ch-name">Desktop / Zoe Audio</span>
+              </label>
+              <span class="mono-val" id="lbl-desk-gain">100%</span>
+            </div>
+            <input id="rng-desk-gain" class="studio-range" type="range" min="0" max="150" value="100">
+          </div>
+
+          <div class="vu-strip">
+            <div class="vu-track"><div id="vu-fill" class="vu-fill"></div></div>
+            <span id="vu-text" class="mono-val">-60.0 dB</span>
+          </div>
+
+          <div class="divider"></div>
+
+          <div class="pip-block">
+            <div class="ch-head">
+              <label class="ch-toggle">
+                <input id="chk-cam" type="checkbox">
+                <span class="ch-name">Webcam PiP (HP HD Camera)</span>
+              </label>
+              <span id="lbl-cam-led" class="led-badge">LED OFF</span>
+            </div>
+
+            <div class="pip-controls-row">
+              <div class="pip-pad" aria-label="Webcam corner position">
+                <button class="pad-cell" data-corner="tl" type="button">TL</button>
+                <button class="pad-cell" data-corner="tr" type="button">TR</button>
+                <button class="pad-cell" data-corner="bl" type="button">BL</button>
+                <button class="pad-cell active" data-corner="br" type="button">BR</button>
+              </div>
+              <div class="pip-size-col">
+                <span class="field-label">PiP Size</span>
+                <div class="pill-choice-row" id="pip-size-choices">
+                  <button class="choice-pill" data-size="sm" type="button">S</button>
+                  <button class="choice-pill active" data-size="md" type="button">M</button>
+                  <button class="choice-pill" data-size="lg" type="button">L</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="divider"></div>
+
+          <div class="field-group">
+            <div class="ch-head">
+              <label class="ch-toggle">
+                <input id="chk-hud" type="checkbox" checked>
+                <span class="ch-name">Lower-Third Broadcast Bar</span>
+              </label>
+            </div>
+            <div class="input-action-row">
+              <input id="input-overlay" class="studio-input" type="text" value="BetterConnect  |  Nuclide Research |||" placeholder="Broadcast ticker text">
+              <button id="btn-apply-overlay" class="btn-pill btn-subtle-sm" type="button">Apply</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: CP/M KERNEL & MONO AUDIT -->
+        <section id="tab-cpm" class="card panel-body hidden" role="tabpanel">
+          <div class="section-head">
+            <h3 class="section-title">Z80 CP/M 2.2 Kernel · Drive A:</h3>
+            <span id="lbl-z80-meta" class="mono-tag">READY</span>
+          </div>
+
+          <div class="com-chips">
+            <button class="chip-btn" data-cpm="DIR" type="button">DIR</button>
+            <button class="chip-btn" data-cpm="STATUS" type="button">STATUS</button>
+            <button class="chip-btn" data-cpm="AUDIT" type="button">AUDIT</button>
+            <button class="chip-btn" data-cpm="YT" type="button">YT</button>
+            <button class="chip-btn" data-cpm="HELP" type="button">HELP</button>
+          </div>
+
+          <pre id="cpm-log" class="cpm-terminal" aria-live="polite"></pre>
+
+          <div class="input-action-row">
+            <span class="cpm-prompt">A&gt;</span>
+            <input id="input-cpm" class="studio-input mono-input" type="text" placeholder="STATUS | SHIELD ON | MIXER ALL | LIVE RTMPS">
+            <button id="btn-run-cpm" class="btn-pill btn-subtle-sm" type="button">Run</button>
+          </div>
+
+          <div class="audit-grid" id="audit-grid">
+            <span class="audit-pill" id="aud-wayland">Wayland Portal</span>
+            <span class="audit-pill" id="aud-dnd">GNOME DND</span>
+            <span class="audit-pill" id="aud-vault">Vault 0600</span>
+            <span class="audit-pill" id="aud-argv">Zero Argv Leak</span>
+          </div>
+        </section>
+      </aside>
+    </div>
+  </main>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <script src="/studio.js"></script>
+</body>
+</html>

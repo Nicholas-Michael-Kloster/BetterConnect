@@ -1,0 +1,468 @@
+/* BetterConnect v2.0 Obsidian Optical Studio Client (strict CSP, zero inline scripts) */
+
+(function () {
+  "use strict";
+
+  const params = new URLSearchParams(window.location.search);
+  const TOKEN = params.get("t") || "";
+  let selectedProto = "rtmps";
+  let lastState = null;
+  let toastTimer = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  function fmtDuration(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    const h = String(Math.floor(s / 3600)).padStart(2, "0");
+    const m = String(Math.floor((s % 3600) / 60)).padStart(2, "0");
+    const r = String(s % 60).padStart(2, "0");
+    return h === "00" ? `${m}:${r}` : `${h}:${m}:${r}`;
+  }
+
+  function showToast(msg) {
+    const el = $("toast");
+    if (!el || !msg) return;
+    el.textContent = msg.trim().split("\n")[0].slice(0, 110);
+    el.classList.remove("hidden");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 2800);
+  }
+
+  function appendLog(text) {
+    const pre = $("cpm-log");
+    if (!pre || !text) return;
+    pre.textContent += text;
+    if (pre.textContent.length > 18000) {
+      pre.textContent = pre.textContent.slice(-14000);
+    }
+    pre.scrollTop = pre.scrollHeight;
+  }
+
+  async function apiGet(path) {
+    const res = await fetch(path, { headers: { "X-BC-Token": TOKEN } });
+    return res.json();
+  }
+
+  async function apiPost(path, payload) {
+    const res = await fetch(path, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-BC-Token": TOKEN,
+      },
+      body: JSON.stringify(payload || {}),
+    });
+    return res.json();
+  }
+
+  async function runCpm(cmd) {
+    appendLog(`A>${cmd}\n`);
+    try {
+      const res = await apiPost("/api/cpm", { cmd });
+      if (res.output) appendLog(res.output);
+      if (typeof res.steps === "number") {
+        $("lbl-z80-meta").textContent = `${res.steps} STEPS · ${res.cycles} CYC`;
+      }
+      if (res.state) applyState(res.state);
+      const firstLine = (res.output || "").trim().split(/\r?\n/).pop();
+      if (firstLine) showToast(firstLine);
+    } catch (err) {
+      appendLog(`ERR: ${err}\n`);
+    }
+  }
+
+  async function studioAction(action, extra) {
+    try {
+      const res = await apiPost("/api/studio", Object.assign({ action }, extra || {}));
+      if (res.state) applyState(res.state);
+      if (res.message) showToast(res.message);
+    } catch (err) {
+      showToast(`Action error: ${err}`);
+    }
+  }
+
+  function drawSparkline(history) {
+    const canvas = $("telemetry-chart");
+    if (!canvas || !history) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(240, Math.round(rect.width * dpr));
+    const h = Math.max(70, Math.round(rect.height * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.clearRect(0, 0, w, h);
+
+    const padX = 8 * dpr;
+    const padY = 10 * dpr;
+    const plotW = w - padX * 2;
+    const plotH = h - padY * 2;
+
+    // Subtle horizontal gridlines
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.07)";
+    ctx.lineWidth = 1 * dpr;
+    for (let i = 0; i <= 3; i++) {
+      const y = padY + (plotH * i) / 3;
+      ctx.beginPath();
+      ctx.moveTo(padX, y);
+      ctx.lineTo(w - padX, y);
+      ctx.stroke();
+    }
+
+    function plotSeries(vals, maxVal, strokeColor, fillTop) {
+      if (!vals || vals.length < 2) return;
+      const n = vals.length;
+      ctx.beginPath();
+      for (let i = 0; i < n; i++) {
+        const x = padX + (plotW * i) / (n - 1);
+        const norm = Math.max(0, Math.min(1, vals[i] / maxVal));
+        const y = padY + plotH * (1 - norm);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = 2 * dpr;
+      ctx.stroke();
+
+      // Subtle translucent area fill
+      ctx.lineTo(padX + plotW, padY + plotH);
+      ctx.lineTo(padX, padY + plotH);
+      ctx.closePath();
+      const grad = ctx.createLinearGradient(0, padY, 0, padY + plotH);
+      grad.addColorStop(0, fillTop);
+      grad.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx.fillStyle = grad;
+      ctx.fill();
+    }
+
+    const targetMax = Math.max(8000, ...(history.kbps || [0]));
+    plotSeries(history.fps || [], 35, "#81C995", "rgba(129, 201, 149, 0.14)");
+    plotSeries(history.audio || [], 100, "#F472B6", "rgba(244, 114, 182, 0.16)");
+    plotSeries(history.kbps || [], targetMax, "#60A5FA", "rgba(96, 165, 250, 0.22)");
+  }
+
+  function applyPreflight(pf) {
+    const pillYt = $("pill-yt");
+    if (!pf) return;
+    const ok = Boolean(pf.rtmps_dual_ok || pf.hls_dual_ok);
+    pillYt.textContent = ok ? `3 · YouTube ${pf.avg_rtt_ms}ms` : "3 · YouTube Offline";
+    pillYt.classList.toggle("ok", ok);
+    $("preflight-advice").textContent = pf.recommendation || "";
+    $("kpi-rtt").textContent = ok ? `${pf.avg_rtt_ms}ms` : "OFF";
+    $("kpi-rtt-sub").textContent = pf.all_ok ? "4/4 TLSv1.3 POPs OK" : "Check network";
+
+    const map = {
+      rtmps_primary: ["rtt-rp", "bar-rp"],
+      rtmps_backup: ["rtt-rb", "bar-rb"],
+      hls_primary: ["rtt-hp", "bar-hp"],
+      hls_backup: ["rtt-hb", "bar-hb"],
+    };
+    (pf.endpoints || []).forEach((ep) => {
+      const ids = map[ep.key];
+      if (!ids) return;
+      const rttEl = $(ids[0]);
+      const barEl = $(ids[1]);
+      if (ep.ok) {
+        rttEl.textContent = `${ep.rtt_ms} ms`;
+        rttEl.classList.remove("err");
+        const pct = Math.max(12, Math.min(100, Math.round(100 - ep.rtt_ms / 3.5)));
+        barEl.style.width = `${pct}%`;
+      } else {
+        rttEl.textContent = ep.error || "ERR";
+        rttEl.classList.add("err");
+        barEl.style.width = "0%";
+      }
+    });
+  }
+
+  function applyState(data) {
+    lastState = data;
+    const eng = data.engine || {};
+    const vault = data.vault || {};
+    const audit = data.audit || {};
+
+    // Readiness pills
+    const pSrc = $("pill-source");
+    pSrc.textContent = eng.screen_attached ? "1 · Source Ready" : "1 · Pick Source";
+    pSrc.classList.toggle("ok", Boolean(eng.screen_attached));
+
+    const pKey = $("pill-key");
+    const keyReady = Boolean(vault.any_key_ready);
+    pKey.textContent = keyReady ? "2 · Key 0600 OK" : "2 · Stream Key";
+    pKey.classList.toggle("ok", keyReady);
+
+    // Header Live / Shield / REC pills
+    const stPill = $("pill-state");
+    const stText = $("pill-state-text");
+    stPill.classList.remove("is-live", "is-shield");
+    if (eng.live) {
+      stPill.classList.add("is-live");
+      stText.textContent = `ON AIR · ${fmtDuration(eng.uptime_sec)}`;
+    } else if (eng.shield) {
+      stPill.classList.add("is-shield");
+      stText.textContent = "SHIELD ACTIVE";
+    } else {
+      stText.textContent = "STANDBY";
+    }
+
+    const recPill = $("pill-rec");
+    if (eng.recording) {
+      recPill.classList.remove("hidden");
+      recPill.textContent = `REC ${fmtDuration(eng.recording_sec)} · ${eng.recording_mb} MB`;
+    } else {
+      recPill.classList.add("hidden");
+    }
+
+    // Monitor floating glass pills
+    $("hud-spec-text").textContent = `${eng.resolution || "1920x1080"} · ${eng.fps || 0} FPS`;
+    $("hud-dot").classList.toggle("live", Boolean(eng.live));
+    $("hud-source-text").textContent = eng.screen_label || "Obsidian Standby Canvas";
+    $("hud-shield-pill").classList.toggle("hidden", !eng.shield);
+    $("monitor-frame").classList.toggle("shield-border", Boolean(eng.shield));
+    const upPill = $("hud-uptime-pill");
+    upPill.classList.toggle("hidden", !eng.live);
+    if (eng.live) upPill.textContent = `ON AIR · ${eng.transport_mode.toUpperCase()} · ${fmtDuration(eng.uptime_sec)}`;
+
+    // KPI tiles
+    $("kpi-fps").textContent = String(eng.fps || 0);
+    $("kpi-fps-sub").textContent = `Target ${eng.target_fps || 30} · ${eng.dropped || 0} drop`;
+    $("kpi-kbps").textContent = String(eng.kbps || 0);
+    $("kpi-kbps-sub").textContent = `Target ${eng.target_bitrate_kbps || 6000} CBR`;
+    $("kpi-audio").textContent = String(eng.audio_peak_db ?? -60);
+    $("dock-proto-tag").textContent = eng.live ? eng.transport_mode.toUpperCase() : "STANDBY";
+
+    // Primary Action Trio buttons
+    const btnLive = $("btn-go-live");
+    btnLive.textContent = eng.live ? "Stop Live" : "Go Live";
+    btnLive.classList.toggle("is-live", Boolean(eng.live));
+
+    const btnSh = $("btn-shield");
+    btnSh.textContent = eng.shield ? "Shield ON · F12" : "Shield · F12";
+    btnSh.classList.toggle("is-active", Boolean(eng.shield));
+
+    // Recording button
+    const btnRec = $("btn-rec");
+    btnRec.textContent = eng.recording ? `Stop REC (${eng.recording_mb} MB)` : "Record Local .ts";
+    btnRec.classList.toggle("is-rec", Boolean(eng.recording));
+
+    // Bitrate pill highlight
+    document.querySelectorAll("#bitrate-choices .choice-pill").forEach((b) => {
+      b.classList.toggle("active", Number(b.dataset.kbps) === Number(eng.target_bitrate_kbps));
+    });
+
+    // Vault status
+    if (keyReady && vault.keys) {
+      let label = "READY (0600)";
+      for (const k of ["default", "rtmps", "hls"]) {
+        if (vault.keys[k] && vault.keys[k].present) {
+          label = `READY · ${k}: ${vault.keys[k].masked}`;
+          break;
+        }
+      }
+      $("vault-status-text").textContent = label;
+    } else {
+      $("vault-status-text").textContent = "Not Set";
+    }
+
+    // Studio Mixer sync
+    $("chk-mic").checked = Boolean(eng.mic);
+    $("chk-desk").checked = Boolean(eng.desktop);
+    $("chk-cam").checked = Boolean(eng.camera);
+    $("chk-hud").checked = Boolean(eng.show_overlay);
+
+    const mg = Math.round((eng.mic_gain ?? 1.0) * 100);
+    const dg = Math.round((eng.desk_gain ?? 1.0) * 100);
+    if (document.activeElement !== $("rng-mic-gain")) $("rng-mic-gain").value = String(mg);
+    if (document.activeElement !== $("rng-desk-gain")) $("rng-desk-gain").value = String(dg);
+    $("lbl-mic-gain").textContent = `${mg}%`;
+    $("lbl-desk-gain").textContent = `${dg}%`;
+
+    $("vu-fill").style.width = `${Math.max(0, Math.min(100, eng.audio_peak || 0))}%`;
+    $("vu-text").textContent = `${Number(eng.audio_peak_db ?? -60).toFixed(1)} dB`;
+
+    const led = $("lbl-cam-led");
+    led.textContent = eng.camera_led_on ? "LED LIVE" : "LED OFF";
+    led.classList.toggle("on", Boolean(eng.camera_led_on));
+
+    document.querySelectorAll(".pad-cell").forEach((b) => {
+      b.classList.toggle("active", b.dataset.corner === eng.pip_corner);
+    });
+    document.querySelectorAll("#pip-size-choices .choice-pill").forEach((b) => {
+      b.classList.toggle("active", b.dataset.size === eng.pip_size);
+    });
+
+    // Mono Privacy Audit pills
+    $("aud-wayland").classList.toggle("ok", Boolean(audit.wayland_portal_isolation));
+    $("aud-dnd").classList.toggle("ok", Boolean(audit.dnd_banners_hidden));
+    $("aud-vault").classList.toggle("ok", Boolean(audit.key_permissions_0600_ok));
+    $("aud-argv").classList.toggle("ok", Boolean(audit.zero_argv_key_leak));
+
+    if (data.preflight) applyPreflight(data.preflight);
+    if (eng.history) drawSparkline(eng.history);
+  }
+
+  function initTabs() {
+    const btns = document.querySelectorAll(".seg-btn");
+    const panels = {
+      connect: $("tab-connect"),
+      studio: $("tab-studio"),
+      cpm: $("tab-cpm"),
+    };
+    btns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.tab;
+        btns.forEach((b) => b.setAttribute("aria-selected", String(b === btn)));
+        Object.entries(panels).forEach(([k, el]) => {
+          el.classList.toggle("hidden", k !== target);
+        });
+      });
+    });
+  }
+
+  function bindEvents() {
+    initTabs();
+
+    $("btn-go-live").addEventListener("click", () => {
+      if (lastState && lastState.engine && lastState.engine.live) {
+        runCpm("STOP");
+      } else {
+        runCpm(`LIVE ${selectedProto.toUpperCase()}`);
+      }
+    });
+    $("btn-shield").addEventListener("click", () => runCpm("SHIELD TOGGLE"));
+    $("btn-pick-window").addEventListener("click", () => runCpm("WINDOW"));
+    $("btn-failover").addEventListener("click", () => runCpm("YT FAILOVER"));
+    $("btn-rec").addEventListener("click", () => studioAction("rec_toggle"));
+
+    $("btn-probe").addEventListener("click", async () => {
+      showToast("Probing 4 YouTube TLSv1.3 POPs...");
+      const res = await apiPost("/api/probe", {});
+      if (res.state) applyState(res.state);
+      if (res.preflight) showToast(res.preflight.recommendation);
+    });
+
+    $("btn-open-yt").addEventListener("click", async () => {
+      await apiPost("/api/open-youtube", {});
+      showToast("Opened YouTube Studio in browser");
+    });
+
+    document.querySelectorAll("#proto-choices .choice-pill").forEach((b) => {
+      b.addEventListener("click", () => {
+        selectedProto = b.dataset.proto;
+        document.querySelectorAll("#proto-choices .choice-pill").forEach((x) => {
+          x.classList.toggle("active", x === b);
+        });
+      });
+    });
+
+    document.querySelectorAll("#bitrate-choices .choice-pill").forEach((b) => {
+      b.addEventListener("click", () => studioAction("bitrate", { kbps: Number(b.dataset.kbps) }));
+    });
+
+    $("btn-save-key").addEventListener("click", async () => {
+      const inp = $("input-key");
+      const val = inp.value.trim();
+      if (!val) {
+        showToast("Paste your YouTube Stream Key first");
+        return;
+      }
+      const kind = selectedProto === "hls" ? "hls" : "default";
+      const res = await apiPost("/api/key", { key: val, kind });
+      inp.value = "";
+      if (res.state) applyState(res.state);
+      showToast(res.message || "Key saved (0600)");
+    });
+
+    // Studio Mixer events
+    $("chk-mic").addEventListener("change", (e) => runCpm(e.target.checked ? "MIXER MIC ON" : "MIXER MIC OFF"));
+    $("chk-desk").addEventListener("change", (e) => runCpm(e.target.checked ? "MIXER DESK ON" : "MIXER DESK OFF"));
+    $("chk-cam").addEventListener("change", (e) => runCpm(e.target.checked ? "MIXER CAM ON" : "MIXER CAM OFF"));
+    $("chk-hud").addEventListener("change", () => studioAction("overlay_toggle"));
+
+    $("rng-mic-gain").addEventListener("input", (e) => {
+      $("lbl-mic-gain").textContent = `${e.target.value}%`;
+    });
+    $("rng-mic-gain").addEventListener("change", (e) => {
+      studioAction("mic_gain", { value: Number(e.target.value) / 100.0 });
+    });
+
+    $("rng-desk-gain").addEventListener("input", (e) => {
+      $("lbl-desk-gain").textContent = `${e.target.value}%`;
+    });
+    $("rng-desk-gain").addEventListener("change", (e) => {
+      studioAction("desk_gain", { value: Number(e.target.value) / 100.0 });
+    });
+
+    $("btn-preset-all").addEventListener("click", () => runCpm("MIXER ALL"));
+    $("btn-preset-silent").addEventListener("click", () => runCpm("MIXER SILENT"));
+    $("btn-preset-voice").addEventListener("click", async () => {
+      await runCpm("MIXER SILENT");
+      await runCpm("MIXER MIC ON");
+    });
+
+    document.querySelectorAll(".pad-cell").forEach((b) => {
+      b.addEventListener("click", () => studioAction("pip_layout", { corner: b.dataset.corner }));
+    });
+    document.querySelectorAll("#pip-size-choices .choice-pill").forEach((b) => {
+      b.addEventListener("click", () => studioAction("pip_layout", { size: b.dataset.size }));
+    });
+
+    $("btn-apply-overlay").addEventListener("click", () => {
+      studioAction("overlay_text", { text: $("input-overlay").value });
+    });
+
+    // CP/M Console
+    document.querySelectorAll(".com-chips .chip-btn").forEach((b) => {
+      b.addEventListener("click", () => runCpm(b.dataset.cpm));
+    });
+    const runInputCpm = () => {
+      const inp = $("input-cpm");
+      const cmd = inp.value.trim();
+      if (!cmd) return;
+      inp.value = "";
+      runCpm(cmd);
+    };
+    $("btn-run-cpm").addEventListener("click", runInputCpm);
+    $("input-cpm").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") runInputCpm();
+    });
+
+    // Global F12 Privacy Shield shortcut
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "F12") {
+        e.preventDefault();
+        runCpm("SHIELD TOGGLE");
+      }
+    });
+  }
+
+  async function pollLoop() {
+    try {
+      const state = await apiGet("/api/state");
+      applyState(state);
+    } catch (_err) {
+      // transient poll error ignored
+    }
+    setTimeout(pollLoop, 500);
+  }
+
+  function boot() {
+    const img = $("monitor-img");
+    if (img) {
+      img.src = `/preview.mjpg?t=${encodeURIComponent(TOKEN)}`;
+    }
+    appendLog("BetterConnect v2.0  [Nuclide Research |||]\n");
+    appendLog("ISO C99 Z80 CPU + CP/M 2.2 BDOS/BIOS (0x40..0x4A) ONLINE\n");
+    appendLog("Press F12 anytime for instant 1-frame Privacy Shield.\n\n");
+    bindEvents();
+    pollLoop();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot);
+  } else {
+    boot();
+  }
+})();

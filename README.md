@@ -2,7 +2,7 @@
 
 **Nuclide Research |||**
 
-**BetterConnect** is a native Linux desktop broadcast application and CP/M-80 Broadcast Operating System (`CPM-CAST 2.2`) built to connect to YouTube Live more reliably than single-socket studio tools. Every live command runs through a deterministic 64K ISO C99 Z80 CP/M 2.2 control kernel (`0x0100` Drive `A:` `.COM` binaries -> `AF_UNIX` BIOS ports `0x40..0x4A`) driving a locked `1080p30` Wayland/PipeWire compositor, active-active Primary + Backup YouTube RTMPS and pure-RAM HLS HTTPS PUT transports, and a 1-frame `F12` Privacy Shield.
+**BetterConnect** is a native Linux desktop broadcast application (`WebKit2GTK 4.1` Obsidian Optical Studio) and CP/M-80 Broadcast Operating System (`CPM-CAST 2.2`) built to connect to YouTube Live more reliably than single-socket studio tools. Every live command runs through a deterministic 64K ISO C99 Z80 CP/M 2.2 control kernel (`0x0100` Drive `A:` `.COM` binaries -> `AF_UNIX` BIOS ports `0x40..0x4A`) driving a locked `1080p30` Wayland/PipeWire compositor, active-active Primary + Backup YouTube RTMPS and pure-RAM HLS HTTPS PUT transports, zero-extra-CPU local `.ts` archive recording, and a 1-frame `F12` Privacy Shield.
 
 ## 1. Why BetterConnect Connects Better
 
@@ -16,6 +16,7 @@ Standard single-socket desktop broadcasters fail live engineering streams in thr
 - **Active-Active Dual YouTube Ingest:** One CBR encode pass (`1080p30`, exact `2.00s` closed GOP IDR keyframes, AAC-LC 48 kHz 128 kbps) feeds **both Primary and Backup** YouTube endpoints simultaneously over isolated auto-reconnecting **RTMPS** (`a.rtmps.youtube.com` + `b.rtmps.youtube.com?backup=1`) or pure-RAM IDR-aligned **HLS HTTPS PUT** (`copy=0` + `copy=1`, rolling 5-segment `media.m3u8`, zero disk segment writes).
 - **Locked `1080p30` Continuous Master Clock:** Native `I420` compositor anchored to an always-live canvas and 48 kHz stereo silence floor, with a decoupled `/dev/video0` webcam feeder so low-light camera exposure never drags the stream below `30 fps` and turning the camera off physically shuts off the camera LED.
 - **1-Frame `F12` Privacy Shield & Mono Firewall:** Wayland `xdg-desktop-portal` ScreenCast isolates only selected windows; GNOME Do Not Disturb locks automatically while live; YouTube Stream Keys stay inside `~/.config/cpm-cast/` (`0600`, zero `/proc/cmdline` exposure); and pressing `F12` (or tripping the sensitive-process watchdog) engages a full Obsidian slate, closes the camera, and mutes audio in one frame without dropping YouTube.
+- **Obsidian Optical Studio UI (`com.nuclide.betterconnect`):** Built on the `nuclide-research.com` `v62` design system (`#000000` Obsidian canvas, `#0A0D14` smoked-glass surfaces, bundled OFL `Google Sans Flex` + `JetBrains Mono` tabular-nums, `31fr : 19fr` Golden Ratio layout, Rule-of-3 `Connect | Studio | CP/M` tabs, live loopback MJPEG monitor with frosted glass HUD pills, real-time 60-second bitrate & audio sparkline, live `0%..150%` Mic/Desktop gain sliders, 4-corner `S/M/L` Webcam PiP placement pad, and 1-click zero-extra-CPU local `.ts` broadcast archive recording into `~/Videos/BetterConnect/`).
 - **Genuine ISO C99 Z80 CP/M 2.2 Control Plane:** Every GUI button and terminal command executes a real assembled Z80 `.COM` binary under a hard step watchdog.
 
 ## 2. Architecture

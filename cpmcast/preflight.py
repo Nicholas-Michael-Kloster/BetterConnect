@@ -89,15 +89,15 @@ def run_youtube_preflight(timeout_sec: float = 3.5) -> Dict[str, Any]:
         recommended_bitrate = 4500
         recommended_protocol = "rtmps"
     elif avg_rtt <= 90.0:
-        recommendation = "EXCELLENT (1080p30 @ 6000 kbps CBR, Primary+Backup Active-Active)"
+        recommendation = "EXCELLENT · 1080p30 · 6000k Dual"
         recommended_bitrate = 6000
         recommended_protocol = "rtmps" if rtmps_dual_ok else "hls"
     elif avg_rtt <= 180.0:
-        recommendation = "GOOD (1080p30 @ 5000 kbps CBR, HLS PUT or RTMPS Dual)"
+        recommendation = "GOOD · 1080p30 · 5000k Dual"
         recommended_bitrate = 5000
         recommended_protocol = "hls" if hls_dual_ok else "rtmps"
     else:
-        recommendation = "HIGH LATENCY (use HLS PUT copy=0+1 for resilient segment retry)"
+        recommendation = "HIGH RTT · Use HLS PUT Dual"
         recommended_bitrate = 4500
         recommended_protocol = "hls" if hls_dual_ok else "rtmps"
 
