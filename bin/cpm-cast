@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""CPM-CAST CLI: CP/M-80 Broadcast Operating System for YouTube Live (Nuclide Research |||)."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from cpmcast.config import (  # noqa: E402
+    CONFIG_DIR,
+    DEFAULT_IPC_SOCK,
+    key_vault_status,
+    load_config,
+    save_stream_key,
+)
+from cpmcast.cpm_bridge import DISK_A_DIR, KERNEL_BIN, exec_cpm_command  # noqa: E402
+from cpmcast.privacy_guard import PrivacyGuard  # noqa: E402
+
+
+def cmd_doctor(_args: argparse.Namespace) -> int:
+    import gi
+
+    gi.require_version("Gst", "1.0")
+    from gi.repository import Gst
+
+    Gst.init(None)
+    coms = sorted(p.name for p in DISK_A_DIR.glob("*.COM")) if DISK_A_DIR.exists() else []
+    needed_gst = [
+        "pipewiresrc", "compositor", "cairooverlay", "x264enc", "h264parse",
+        "audiomixer", "pulsesrc", "avenc_aac", "mpegtsmux", "flvmux", "rtmp2sink", "gtksink",
+    ]
+    missing_gst = [e for e in needed_gst if Gst.ElementFactory.find(e) is None]
+    cfg = load_config()
+    guard = PrivacyGuard()
+    audit = guard.run_audit()
+
+    report = {
+        "brand": "Nuclide Research |||",
+        "kernel_binary_ready": KERNEL_BIN.exists(),
+        "disk_a_com_count": len(coms),
+        "disk_a_coms": coms,
+        "gstreamer_version": Gst.version_string(),
+        "missing_gst_elements": missing_gst,
+        "pipewire_mic_detected": cfg.mic_device,
+        "pipewire_desktop_monitor_detected": cfg.desktop_monitor_device,
+        "camera_device_present": os.path.exists(cfg.camera_device),
+        "privacy_audit": audit,
+    }
+    print(json.dumps(report, indent=2))
+    return 0 if (KERNEL_BIN.exists() and len(coms) >= 11 and not missing_gst) else 1
+
+
+def cmd_key(args: argparse.Namespace) -> int:
+    if args.key_action == "status":
+        print(json.dumps(key_vault_status(), indent=2))
+        return 0
+    if args.key_action == "set":
+        if sys.stdin.isatty():
+            val = getpass.getpass(f"Enter YouTube Stream Key ({args.kind}, hidden): ").strip()
+        else:
+            val = sys.stdin.read().strip()
+        if not val:
+            print("Aborted: empty key.", file=sys.stderr)
+            return 1
+        path = save_stream_key(val, kind=args.kind)
+        print(f"Saved YouTube stream key ({args.kind}) securely to {path} (mode 0600).")
+        return 0
+    return 1
+
+
+def cmd_daemon(args: argparse.Namespace) -> int:
+    import gi
+
+    gi.require_version("GLib", "2.0")
+    from gi.repository import GLib
+    from cpmcast.media_engine import BroadcastMediaEngine
+
+    engine = BroadcastMediaEngine(
+        ipc_socket_path=args.ipc,
+        headless=True,
+    )
+    engine.start()
+    loop = GLib.MainLoop()
+
+    def handle_sig(*_a):
+        engine.stop()
+        loop.quit()
+
+    signal.signal(signal.SIGINT, handle_sig)
+    signal.signal(signal.SIGTERM, handle_sig)
+    print(f"CPM-CAST headless Media Engine listening on BIOS IPC: {args.ipc}", flush=True)
+    loop.run()
+    return 0
+
+
+def cmd_shell(args: argparse.Namespace) -> int:
+    cmd = [str(KERNEL_BIN), "--disk-a", str(DISK_A_DIR), "--ipc", args.ipc]
+    return subprocess.call(cmd)
+
+
+def cmd_exec(args: argparse.Namespace) -> int:
+    res = exec_cpm_command(" ".join(args.cpm_cmd), ipc_sock=args.ipc)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(res.get("output", ""), end="")
+    return int(res.get("exit_code", 0))
+
+
+def cmd_deck(args: argparse.Namespace) -> int:
+    from cpmcast.deck_ui import run_deck
+
+    run_deck(config_dir=CONFIG_DIR, ipc_sock=args.ipc)
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(
+        prog="cpm-cast",
+        description="CPM-CAST 2.2: CP/M-80 Broadcast Operating System for YouTube Live (Nuclide Research |||)",
+    )
+    p.add_argument("--ipc", default=DEFAULT_IPC_SOCK, help="AF_UNIX BIOS IPC socket path")
+    sub = p.add_subparsers(dest="action")
+
+    sub.add_parser("deck", help="Launch native GTK3 GEM Broadcast Deck + live CP/M A> console")
+    sub.add_parser("shell", help="Open interactive Z80 CP/M 2.2 A> terminal shell")
+    sub.add_parser("daemon", help="Run headless PipeWire/GStreamer/YouTube Media Engine daemon")
+    sub.add_parser("doctor", help="Verify C99 Z80 kernel, .COM binaries, GStreamer, PipeWire, and Mono guard")
+
+    p_exec = sub.add_parser("exec", help="Execute one CP/M .COM command (e.g. 'STATUS', 'SHIELD ON', 'LIVE RTMPS')")
+    p_exec.add_argument("cpm_cmd", nargs="+", help="CP/M command and arguments")
+    p_exec.add_argument("--json", action="store_true", help="Emit structured JSON telemetry")
+
+    p_key = sub.add_parser("key", help="Manage 0600 YouTube Stream Key Vault (never passed on argv)")
+    p_key.add_argument("key_action", choices=["set", "status"])
+    p_key.add_argument("--kind", choices=["default", "rtmps", "hls"], default="default")
+
+    args = p.parse_args()
+    if args.action is None or args.action == "deck":
+        return cmd_deck(args)
+    if args.action == "shell":
+        return cmd_shell(args)
+    if args.action == "daemon":
+        return cmd_daemon(args)
+    if args.action == "doctor":
+        return cmd_doctor(args)
+    if args.action == "exec":
+        return cmd_exec(args)
+    if args.action == "key":
+        return cmd_key(args)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
