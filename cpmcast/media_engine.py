@@ -341,6 +341,7 @@ class BroadcastMediaEngine:
         self._fps_measured: int = 0
         self._last_fps_ts: float = time.monotonic()
         self._last_fps_frames: int = 0
+        self._frame_times: Deque[float] = collections.deque(maxlen=90)
         self._live_start_ts: float = 0.0
         self.encoder_backend: str = "x264enc"
         self.encoder_hw: bool = False
@@ -387,6 +388,10 @@ class BroadcastMediaEngine:
         self._cam_ovl: Optional[Gst.Element] = None
         self._hud_ovl: Optional[Gst.Element] = None
         self._shield_ovl: Optional[Gst.Element] = None
+        self._blank_pixbuf: Optional[GdkPixbuf.Pixbuf] = None
+        self._standby_pixbuf: Optional[GdkPixbuf.Pixbuf] = None
+        self._hud_pixbuf: Optional[GdkPixbuf.Pixbuf] = None
+        self._shield_pixbuf: Optional[GdkPixbuf.Pixbuf] = None
         self._v_enc: Optional[Gst.Element] = None
         self._x264_enc: Optional[Gst.Element] = None
         self._cam_pipe: Optional[Gst.Pipeline] = None
@@ -449,8 +454,8 @@ class BroadcastMediaEngine:
         )
 
         # Standby Studio Card (centered lightweight overlay when no Wayland window attached yet)
-        st_w = min(760, max(380, int(w * 0.42)))
-        st_h = min(210, max(120, int(h * 0.21)))
+        st_w = min(980, max(440, int(w * 0.52)))
+        st_h = min(308, max(150, int(h * 0.29)))
         standby_ovl = Gst.ElementFactory.make("gdkpixbufoverlay", "standby_ovl")
         standby_ovl.set_property("offset-x", (w - st_w) // 2)
         standby_ovl.set_property("offset-y", (h - st_h) // 2)
@@ -467,22 +472,28 @@ class BroadcastMediaEngine:
         cam_ovl.set_property("alpha", 0.0)
         self._cam_ovl = cam_ovl
 
-        # Lower-third Broadcast HUD Overlay (42px obsidian glass strip)
+        # Lower-third Broadcast HUD Overlay (54px broadcast-crisp obsidian glass strip)
+        hud_h = 54 if h >= 720 else 36
+        self._hud_height = hud_h
         hud_ovl = Gst.ElementFactory.make("gdkpixbufoverlay", "hud_ovl")
         hud_ovl.set_property("offset-x", 0)
-        hud_ovl.set_property("offset-y", max(0, h - 42))
+        hud_ovl.set_property("offset-y", max(0, h - hud_h))
         hud_ovl.set_property("alpha", 1.0 if self.show_overlay else 0.0)
         self._hud_ovl = hud_ovl
 
         # 1-Frame Privacy Shield Card (centered on zeroed Obsidian full canvas)
-        card_w = min(920, max(420, int(w * 0.48)))
-        card_h = min(220, max(120, int(h * 0.22)))
+        card_w = min(980, max(440, int(w * 0.52)))
+        card_h = min(308, max(150, int(h * 0.29)))
         shield_ovl = Gst.ElementFactory.make("gdkpixbufoverlay", "shield_ovl")
         shield_ovl.set_property("offset-x", (w - card_w) // 2)
         shield_ovl.set_property("offset-y", (h - card_h) // 2)
         shield_ovl.set_property("alpha", 1.0 if self.shield else 0.0)
         self._shield_ovl = shield_ovl
         self._shield_card_size = (card_w, card_h)
+
+        # Cached 1x1 fully transparent pixbuf so hiding gdkpixbufoverlay is 1-frame exact with zero ghosting
+        blank_surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 2, 2)
+        self._blank_pixbuf = _cairo_surface_to_pixbuf(blank_surf)
 
         shield_ovl.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self._on_video_frame_probe)
 
@@ -505,6 +516,7 @@ class BroadcastMediaEngine:
             prev_sink = Gst.ElementFactory.make("appsink", "prev_sink")
             prev_sink.set_property("emit-signals", True)
             prev_sink.set_property("sync", False)
+            prev_sink.set_property("async", False)
             prev_sink.set_property("drop", True)
             prev_sink.set_property("max-buffers", 1)
             prev_sink.connect("new-sample", self._on_jpeg_sample)
@@ -512,6 +524,7 @@ class BroadcastMediaEngine:
         else:
             prev_sink = Gst.ElementFactory.make("fakesink", "prev_sink")
             prev_sink.set_property("sync", False)
+            prev_sink.set_property("async", False)
             prev_elements.append(prev_sink)
         self.preview_sink = prev_sink
 
@@ -596,6 +609,7 @@ class BroadcastMediaEngine:
         ts_sink = Gst.ElementFactory.make("appsink", "ts_sink")
         ts_sink.set_property("emit-signals", True)
         ts_sink.set_property("sync", False)
+        ts_sink.set_property("async", False)
         ts_sink.set_property("drop", True)
         ts_sink.set_property("max-buffers", 32)
         ts_sink.connect("new-sample", self._on_ts_sample)
@@ -612,6 +626,7 @@ class BroadcastMediaEngine:
         flv_sink = Gst.ElementFactory.make("appsink", "flv_sink")
         flv_sink.set_property("emit-signals", True)
         flv_sink.set_property("sync", False)
+        flv_sink.set_property("async", False)
         flv_sink.set_property("drop", True)
         flv_sink.set_property("max-buffers", 32)
         flv_sink.connect("new-sample", self._on_flv_sample)
@@ -715,24 +730,46 @@ class BroadcastMediaEngine:
         surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, cw, ch)
         ctx = cairo.Context(surf)
 
-        # Obsidian Optical Studio smoked card
-        ctx.set_source_rgba(0.039, 0.051, 0.078, 0.96)  # #0A0D14
-        ctx.rectangle(0, 0, cw, ch)
-        ctx.fill()
-        ctx.set_line_width(1.5)
+        # Rounded obsidian smoked-glass broadcast reference plate
+        rad = min(20.0, ch * 0.14)
+        ctx.new_sub_path()
+        ctx.arc(cw - rad - 1, rad + 1, rad, -math.pi / 2, 0)
+        ctx.arc(cw - rad - 1, ch - rad - 1, rad, 0, math.pi / 2)
+        ctx.arc(rad + 1, ch - rad - 1, rad, math.pi / 2, math.pi)
+        ctx.arc(rad + 1, rad + 1, rad, math.pi, 3 * math.pi / 2)
+        ctx.close_path()
+
+        bg_pat = cairo.LinearGradient(0, 0, cw, ch)
+        bg_pat.add_color_stop_rgba(0.0, 0.047, 0.067, 0.118, 0.96)
+        bg_pat.add_color_stop_rgba(0.5, 0.035, 0.047, 0.075, 0.98)
+        bg_pat.add_color_stop_rgba(1.0, 0.075, 0.043, 0.082, 0.96)
+        ctx.set_source(bg_pat)
+        ctx.fill_preserve()
+
+        ctx.set_line_width(1.25)
         ctx.set_source_rgba(1.0, 1.0, 1.0, 0.14)
-        ctx.rectangle(1, 1, cw - 2, ch - 2)
         ctx.stroke()
 
-        # Centered Rule-of-3 optical triad rule (Blue | Silver | Pink)
-        seg_w = 34
+        # Subtle viewfinder corner reticle ticks (Blue left, Pink right)
+        tk = max(10, int(ch * 0.075))
+        pad = 14
+        ctx.set_line_width(1.6)
+        ctx.set_source_rgba(0.376, 0.647, 0.980, 0.62)
+        ctx.move_to(pad, pad + tk); ctx.line_to(pad, pad); ctx.line_to(pad + tk, pad); ctx.stroke()
+        ctx.move_to(pad, ch - pad - tk); ctx.line_to(pad, ch - pad); ctx.line_to(pad + tk, ch - pad); ctx.stroke()
+        ctx.set_source_rgba(0.957, 0.447, 0.714, 0.62)
+        ctx.move_to(cw - pad - tk, pad); ctx.line_to(cw - pad, pad); ctx.line_to(cw - pad, pad + tk); ctx.stroke()
+        ctx.move_to(cw - pad - tk, ch - pad); ctx.line_to(cw - pad, ch - pad); ctx.line_to(cw - pad, ch - pad - tk); ctx.stroke()
+
+        # Centered Rule-of-3 optical triad prism bar (Blue | Silver | Pink)
+        seg_w = 42
         gap = 8
         rx = (cw - (seg_w * 3 + gap * 2)) / 2.0
-        ry = ch * 0.22
+        ry = ch * 0.21
         ctx.set_source_rgb(0.231, 0.510, 0.965)  # #3B82F6
         ctx.rectangle(rx, ry, seg_w, 3)
         ctx.fill()
-        ctx.set_source_rgb(0.898, 0.906, 0.922)  # #E5E7EB
+        ctx.set_source_rgb(0.922, 0.933, 0.953)  # #EBF0F3
         ctx.rectangle(rx + seg_w + gap, ry, seg_w, 3)
         ctx.fill()
         ctx.set_source_rgb(0.925, 0.282, 0.600)  # #EC4899
@@ -741,22 +778,31 @@ class BroadcastMediaEngine:
 
         ctx.select_font_face("sans-serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
         ctx.set_source_rgb(1.0, 1.0, 1.0)
-        title = "BetterConnect  |  Ready to Capture"
-        ext = _fit_font_size(ctx, title, max(20, int(cw * 0.044)), max_width=max(80, cw - 24))
-        ctx.move_to((cw - ext.width) / 2.0, ch * 0.52)
+        title = "BetterConnect Studio"
+        ext = _fit_font_size(ctx, title, max(24, int(cw * 0.048)), max_width=max(80, cw - 68))
+        ctx.move_to((cw - ext.width) / 2.0, ch * 0.49)
         ctx.show_text(title)
 
-        ctx.select_font_face("monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-        ctx.set_source_rgb(0.557, 0.588, 0.643)  # #8E96A4
-        sub = "Click Pick Window or run A>WINDOW to attach a Wayland source"
-        ext2 = _fit_font_size(ctx, sub, max(11, int(cw * 0.020)), max_width=max(80, cw - 24))
-        ctx.move_to((cw - ext2.width) / 2.0, ch * 0.74)
+        ctx.select_font_face("sans-serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+        ctx.set_source_rgb(0.79, 0.82, 0.87)
+        sub = "Pick a Wayland window below, or press Go Live to stream directly"
+        ext2 = _fit_font_size(ctx, sub, max(13, int(cw * 0.022)), max_width=max(80, cw - 68))
+        ctx.move_to((cw - ext2.width) / 2.0, ch * 0.66)
         ctx.show_text(sub)
 
+        ctx.select_font_face("monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+        ctx.set_source_rgba(0.60, 0.65, 0.72, 0.92)
+        spec = f"{self.cfg.width}x{self.cfg.height}  |  {self.cfg.fps} FPS  |  48 kHz AAC-LC  |  CPM-CAST 2.2"
+        ext3 = _fit_font_size(ctx, spec, max(11, int(cw * 0.017)), max_width=max(80, cw - 68))
+        ctx.move_to((cw - ext3.width) / 2.0, ch * 0.83)
+        ctx.show_text(spec)
+
         pb = _cairo_surface_to_pixbuf(surf)
+        self._standby_pixbuf = pb
+        visible = not (screen_visible or shield)
         with self._ovl_lock:
-            _gst_set_property(self._standby_ovl, "pixbuf", pb)
-            _gst_set_property(self._standby_ovl, "alpha", 0.0 if (screen_visible or shield) else 1.0)
+            _gst_set_property(self._standby_ovl, "alpha", 1.0 if visible else 0.0)
+            _gst_set_property(self._standby_ovl, "pixbuf", pb if visible else (self._blank_pixbuf or pb))
 
     def _render_hud_pixbuf(self) -> None:
         if self._hud_ovl is None:
@@ -774,11 +820,12 @@ class BroadcastMediaEngine:
             show_overlay = self.show_overlay
             shield = self.shield
 
-        w, bar_h = self.cfg.width, 42
+        w = self.cfg.width
+        bar_h = getattr(self, "_hud_height", 54 if self.cfg.height >= 720 else 36)
         surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, bar_h)
         ctx = cairo.Context(surf)
 
-        ctx.set_source_rgba(0.039, 0.051, 0.078, 0.92)  # #0A0D14
+        ctx.set_source_rgba(0.039, 0.051, 0.078, 0.94)  # #0A0D14
         ctx.rectangle(0, 0, w, bar_h)
         ctx.fill()
 
@@ -790,45 +837,57 @@ class BroadcastMediaEngine:
         pat.add_color_stop_rgb(0.72, 0.957, 0.447, 0.714)  # #F472B6
         pat.add_color_stop_rgb(1.00, 0.925, 0.282, 0.600)  # #EC4899
         ctx.set_source(pat)
-        ctx.rectangle(0, 0, w, 2)
+        ctx.rectangle(0, 0, w, 2.5)
         ctx.fill()
 
+        cy = bar_h * 0.54
+        base_y = bar_h * 0.66
+        font_sz = 19 if w >= 1280 else 13
         ctx.select_font_face("monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        ctx.set_font_size(14 if w >= 1280 else 12)
+        ctx.set_font_size(font_sz)
         if live:
+            ctx.set_source_rgba(0.925, 0.282, 0.600, 0.28)
+            ctx.arc(28, cy, 10.0, 0, 2 * math.pi)
+            ctx.fill()
             ctx.set_source_rgb(0.925, 0.282, 0.600)
-            ctx.arc(22, 22, 5.5, 0, 2 * math.pi)
+            ctx.arc(28, cy, 6.0, 0, 2 * math.pi)
             ctx.fill()
             ctx.set_source_rgb(1.0, 1.0, 1.0)
             status_lbl = f"ON AIR  {transport_mode.upper()}"
-            ctx.move_to(36, 27)
+            ctx.move_to(46, base_y)
             ctx.show_text(status_lbl)
         else:
             ctx.set_source_rgb(0.376, 0.647, 0.980)
-            ctx.arc(22, 22, 5.5, 0, 2 * math.pi)
+            ctx.arc(28, cy, 6.0, 0, 2 * math.pi)
             ctx.fill()
-            ctx.set_source_rgb(0.784, 0.804, 0.839)
+            ctx.set_source_rgb(0.84, 0.87, 0.92)
             status_lbl = "STANDBY"
-            ctx.move_to(36, 27)
+            ctx.move_to(46, base_y)
             ctx.show_text(status_lbl)
 
         st_ext = ctx.text_extents(status_lbl)
-        title_x = max(int(36 + st_ext.x_advance + 18), min(215, int(w * 0.22)))
-        ctx.set_source_rgb(0.95, 0.96, 0.99)
-        ctx.move_to(title_x, 27)
+        title_x = max(int(46 + st_ext.x_advance + 24), min(240, int(w * 0.20)))
+        ctx.select_font_face("sans-serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        ctx.set_font_size(font_sz)
+        ctx.set_source_rgb(0.97, 0.98, 1.0)
+        ctx.move_to(title_x, base_y)
         ctx.show_text(overlay_text[:80])
 
-        rec_tag = "  REC" if recording else ""
-        badges = f"MIC:{'ON' if mic_on else '--'}  DESK:{'ON' if desk_on else '--'}  CAM:{'ON' if cam_on else '--'}{rec_tag}"
+        ctx.select_font_face("monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        ctx.set_font_size(max(12, font_sz - 2))
+        rec_tag = "   REC" if recording else ""
+        badges = f"MIC:{'ON' if mic_on else '--'}   DESK:{'ON' if desk_on else '--'}   CAM:{'ON' if cam_on else '--'}{rec_tag}"
         bext = ctx.text_extents(badges)
-        ctx.set_source_rgb(0.557, 0.588, 0.643)
-        ctx.move_to(w - bext.width - 20, 27)
+        ctx.set_source_rgb(0.68, 0.72, 0.78)
+        ctx.move_to(w - bext.width - 26, base_y)
         ctx.show_text(badges)
 
         pb = _cairo_surface_to_pixbuf(surf)
+        self._hud_pixbuf = pb
+        visible = bool(show_overlay and not shield)
         with self._ovl_lock:
-            _gst_set_property(self._hud_ovl, "pixbuf", pb)
-            _gst_set_property(self._hud_ovl, "alpha", 1.0 if (show_overlay and not shield) else 0.0)
+            _gst_set_property(self._hud_ovl, "alpha", 1.0 if visible else 0.0)
+            _gst_set_property(self._hud_ovl, "pixbuf", pb if visible else (self._blank_pixbuf or pb))
 
     def _render_shield_pixbuf(self) -> None:
         if self._shield_ovl is None:
@@ -839,47 +898,76 @@ class BroadcastMediaEngine:
         surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, cw, ch)
         ctx = cairo.Context(surf)
 
-        ctx.set_source_rgb(0.039, 0.051, 0.078)
-        ctx.rectangle(0, 0, cw, ch)
-        ctx.fill()
-        ctx.set_line_width(1.5)
-        ctx.set_source_rgba(0.957, 0.447, 0.714, 0.45)
-        ctx.rectangle(1, 1, cw - 2, ch - 2)
+        rad = min(20.0, ch * 0.14)
+        ctx.new_sub_path()
+        ctx.arc(cw - rad - 1, rad + 1, rad, -math.pi / 2, 0)
+        ctx.arc(cw - rad - 1, ch - rad - 1, rad, 0, math.pi / 2)
+        ctx.arc(rad + 1, ch - rad - 1, rad, math.pi / 2, math.pi)
+        ctx.arc(rad + 1, rad + 1, rad, math.pi, 3 * math.pi / 2)
+        ctx.close_path()
+
+        bg_pat = cairo.LinearGradient(0, 0, cw, ch)
+        bg_pat.add_color_stop_rgba(0.0, 0.075, 0.039, 0.078, 0.98)
+        bg_pat.add_color_stop_rgba(0.5, 0.043, 0.047, 0.082, 0.98)
+        bg_pat.add_color_stop_rgba(1.0, 0.105, 0.035, 0.085, 0.98)
+        ctx.set_source(bg_pat)
+        ctx.fill_preserve()
+
+        ctx.set_line_width(1.6)
+        ctx.set_source_rgba(0.957, 0.447, 0.714, 0.58)
         ctx.stroke()
 
-        pat = cairo.LinearGradient(0, 0, cw, 0)
-        pat.add_color_stop_rgb(0.0, 0.114, 0.306, 0.847)
-        pat.add_color_stop_rgb(0.5, 0.90, 0.91, 0.92)
-        pat.add_color_stop_rgb(1.0, 0.925, 0.282, 0.600)
-        ctx.set_source(pat)
-        ctx.rectangle(0, 0, cw, 3)
+        # Luminous Pink lock corner reticles
+        tk = max(12, int(ch * 0.08))
+        pad = 16
+        ctx.set_line_width(1.8)
+        ctx.set_source_rgba(0.957, 0.447, 0.714, 0.85)
+        ctx.move_to(pad, pad + tk); ctx.line_to(pad, pad); ctx.line_to(pad + tk, pad); ctx.stroke()
+        ctx.move_to(pad, ch - pad - tk); ctx.line_to(pad, ch - pad); ctx.line_to(pad + tk, ch - pad); ctx.stroke()
+        ctx.move_to(cw - pad - tk, pad); ctx.line_to(cw - pad, pad); ctx.line_to(cw - pad, pad + tk); ctx.stroke()
+        ctx.move_to(cw - pad - tk, ch - pad); ctx.line_to(cw - pad, ch - pad); ctx.line_to(cw - pad, ch - pad - tk); ctx.stroke()
+
+        # Centered Rule-of-3 prism beam
+        seg_w = 42
+        gap = 8
+        rx = (cw - (seg_w * 3 + gap * 2)) / 2.0
+        ry = ch * 0.21
+        ctx.set_source_rgb(0.231, 0.510, 0.965)
+        ctx.rectangle(rx, ry, seg_w, 3)
+        ctx.fill()
+        ctx.set_source_rgb(0.922, 0.933, 0.953)
+        ctx.rectangle(rx + seg_w + gap, ry, seg_w, 3)
+        ctx.fill()
+        ctx.set_source_rgb(0.925, 0.282, 0.600)
+        ctx.rectangle(rx + 2 * (seg_w + gap), ry, seg_w, 3)
         ctx.fill()
 
         ctx.select_font_face("sans-serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
         ctx.set_source_rgb(1.0, 1.0, 1.0)
         title = "PRIVACY SHIELD ENGAGED"
-        ext = _fit_font_size(ctx, title, max(20, int(cw * 0.043)), max_width=max(80, cw - 24))
-        ctx.move_to((cw - ext.width) / 2.0, ch * 0.45)
+        ext = _fit_font_size(ctx, title, max(24, int(cw * 0.045)), max_width=max(80, cw - 68))
+        ctx.move_to((cw - ext.width) / 2.0, ch * 0.49)
         ctx.show_text(title)
 
         ctx.select_font_face("monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-        ctx.set_source_rgb(0.557, 0.588, 0.643)
+        ctx.set_source_rgb(0.75, 0.78, 0.84)
         sub = "BetterConnect  |  Nuclide Research |||  VIDEO, CAMERA LED & AUDIO PROTECTED"
-        ext2 = _fit_font_size(ctx, sub, max(11, int(cw * 0.020)), max_width=max(80, cw - 24))
-        ctx.move_to((cw - ext2.width) / 2.0, ch * 0.67)
+        ext2 = _fit_font_size(ctx, sub, max(12, int(cw * 0.019)), max_width=max(80, cw - 68))
+        ctx.move_to((cw - ext2.width) / 2.0, ch * 0.68)
         ctx.show_text(sub)
 
         if self.guard.tripped and self.guard.last_trip_reason:
             ctx.set_source_rgb(0.957, 0.447, 0.714)
             reason = f"MONO FIREWALL AUTO-LATCH: {self.guard.last_trip_reason}"
-            ext3 = _fit_font_size(ctx, reason, max(10, int(cw * 0.018)), max_width=max(80, cw - 24))
+            ext3 = _fit_font_size(ctx, reason, max(11, int(cw * 0.018)), max_width=max(80, cw - 68))
             ctx.move_to((cw - ext3.width) / 2.0, ch * 0.85)
             ctx.show_text(reason)
 
         pb = _cairo_surface_to_pixbuf(surf)
+        self._shield_pixbuf = pb
         with self._ovl_lock:
-            _gst_set_property(self._shield_ovl, "pixbuf", pb)
             _gst_set_property(self._shield_ovl, "alpha", 1.0 if shield else 0.0)
+            _gst_set_property(self._shield_ovl, "pixbuf", pb if shield else (self._blank_pixbuf or pb))
 
     def _sync_layer_alphas(self) -> None:
         with self._lock:
@@ -890,18 +978,34 @@ class BroadcastMediaEngine:
             show_overlay = self.show_overlay
         screen_visible = screen_attached and (not shield) and (not hide_screen)
         want_cam = bool(cam_on and (not shield) and self.enable_camera)
+        standby_visible = not (screen_visible or shield)
+        hud_visible = bool(show_overlay and not shield)
 
         with self._ovl_lock:
             if self._screen_pad is not None:
                 _gst_set_property(self._screen_pad, "alpha", 1.0 if screen_visible else 0.0)
             if self._standby_ovl is not None:
-                _gst_set_property(self._standby_ovl, "alpha", 0.0 if (screen_visible or shield) else 1.0)
+                _gst_set_property(self._standby_ovl, "alpha", 1.0 if standby_visible else 0.0)
+                if standby_visible and self._standby_pixbuf is not None:
+                    _gst_set_property(self._standby_ovl, "pixbuf", self._standby_pixbuf)
+                elif not standby_visible and self._blank_pixbuf is not None:
+                    _gst_set_property(self._standby_ovl, "pixbuf", self._blank_pixbuf)
             if self._cam_ovl is not None:
                 _gst_set_property(self._cam_ovl, "alpha", 1.0 if want_cam else 0.0)
+                if not want_cam and self._blank_pixbuf is not None:
+                    _gst_set_property(self._cam_ovl, "pixbuf", self._blank_pixbuf)
             if self._hud_ovl is not None:
-                _gst_set_property(self._hud_ovl, "alpha", 1.0 if (show_overlay and not shield) else 0.0)
+                _gst_set_property(self._hud_ovl, "alpha", 1.0 if hud_visible else 0.0)
+                if hud_visible and self._hud_pixbuf is not None:
+                    _gst_set_property(self._hud_ovl, "pixbuf", self._hud_pixbuf)
+                elif not hud_visible and self._blank_pixbuf is not None:
+                    _gst_set_property(self._hud_ovl, "pixbuf", self._blank_pixbuf)
             if self._shield_ovl is not None:
                 _gst_set_property(self._shield_ovl, "alpha", 1.0 if shield else 0.0)
+                if shield and self._shield_pixbuf is not None:
+                    _gst_set_property(self._shield_ovl, "pixbuf", self._shield_pixbuf)
+                elif not shield and self._blank_pixbuf is not None:
+                    _gst_set_property(self._shield_ovl, "pixbuf", self._blank_pixbuf)
 
         if want_cam:
             self._start_camera_pip()
@@ -915,13 +1019,22 @@ class BroadcastMediaEngine:
         audio_peak = 0
         with self._hist_lock:
             self._frame_count += 1
+            self._frame_times.append(now)
+            cutoff = now - 2.0
+            while len(self._frame_times) > 2 and self._frame_times[0] < cutoff:
+                self._frame_times.popleft()
             dt = now - self._last_fps_ts
-            if dt >= 1.0:
-                self._fps_measured = int(round((self._frame_count - self._last_fps_frames) / dt))
+            if dt >= 0.5:
+                span = self._frame_times[-1] - self._frame_times[0] if len(self._frame_times) >= 2 else 0.0
+                if span >= 0.45 and len(self._frame_times) >= 4:
+                    raw_fps = (len(self._frame_times) - 1) / span
+                else:
+                    raw_fps = (self._frame_count - self._last_fps_frames) / max(dt, 0.001)
+                self._fps_measured = int(round(raw_fps))
                 self._last_fps_frames = self._frame_count
                 self._last_fps_ts = now
                 fps_measured = self._fps_measured
-                if now - self._last_hist_ts >= 0.9:
+                if now - self._last_hist_ts >= 0.95:
                     self._last_hist_ts = now
                     need_hist = True
                     audio_peak = self.audio_peak_pct

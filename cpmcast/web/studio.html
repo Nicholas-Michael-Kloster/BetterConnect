@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>BetterConnect · Nuclide Research |||</title>
+  <title>BetterConnect &middot; Nuclide Research |||</title>
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <link rel="stylesheet" href="/studio.css">
 </head>
@@ -43,7 +43,7 @@
     </div>
 
     <div class="golden-stage">
-      <!-- LEFT MAIN STAGE (31fr): Live Monitor + Determined Analytics Telemetry Dock -->
+      <!-- LEFT MAIN STAGE (31fr): 16:9 Program Monitor + Cinema Deck Bar + Precision Telemetry -->
       <section class="stage-col" aria-label="Live broadcast stage">
         <div class="monitor-frame" id="monitor-frame">
           <img id="monitor-img" class="monitor-img" alt="BetterConnect live broadcast monitor">
@@ -52,6 +52,7 @@
             <span id="monitor-poster-title" class="poster-title">OBSIDIAN STANDBY FEED</span>
             <span id="monitor-poster-sub" class="poster-sub">Connecting to local MJPEG preview bus...</span>
           </div>
+          <div class="monitor-reticle" aria-hidden="true"></div>
           <div class="monitor-hud-top">
             <div class="glass-pill" id="hud-spec">
               <span class="glass-dot" id="hud-dot"></span>
@@ -67,6 +68,31 @@
           </div>
         </div>
 
+        <!-- Cinema Deck Bar: Source, Scenes, Record & Privacy Shield right under the monitor -->
+        <div class="card cinema-deck-bar" aria-label="Monitor deck controls">
+          <div class="deck-group deck-source-group">
+            <button id="btn-pick-window" class="deck-btn" type="button">Pick Window</button>
+            <button id="btn-restore-window" class="deck-btn deck-btn-muted" type="button" title="Restore previous Wayland portal capture token">Restore</button>
+          </div>
+
+          <div class="deck-divider" aria-hidden="true"></div>
+
+          <div class="scene-row" role="group" aria-label="Scene presets">
+            <button class="scene-btn active" data-scene="standby" type="button">Standby</button>
+            <button class="scene-btn" data-scene="fullscreen" type="button">Full Screen</button>
+            <button class="scene-btn" data-scene="screen_pip" type="button">Screen + PiP</button>
+            <button class="scene-btn" data-scene="shield" type="button">Shield Slate</button>
+          </div>
+
+          <div class="deck-divider" aria-hidden="true"></div>
+
+          <div class="deck-group deck-utility-group">
+            <button id="btn-rec" class="deck-btn deck-btn-rec" type="button">Record .ts</button>
+            <button id="btn-shield" class="deck-btn deck-btn-pink" type="button">Shield &middot; F12</button>
+          </div>
+        </div>
+
+        <!-- Precision Broadcast Telemetry Dock -->
         <div class="card dock-card">
           <div class="dock-head">
             <div class="dock-title-wrap">
@@ -74,29 +100,29 @@
               <h2 class="dock-title">Broadcast Telemetry</h2>
             </div>
             <div class="dock-legend">
-              <span class="leg-item"><span class="leg-swatch leg-ok"></span>FPS</span>
               <span class="leg-item"><span class="leg-swatch leg-blue"></span>Bitrate</span>
+              <span class="leg-item"><span class="leg-swatch leg-ok"></span>FPS</span>
               <span class="leg-item"><span class="leg-swatch leg-pink"></span>Audio</span>
-              <span id="dock-proto-tag" class="mono-tag">IDLE</span>
+              <span id="dock-proto-tag" class="mono-tag">STANDBY</span>
             </div>
           </div>
 
           <div class="kpi-row">
-            <div class="scale-pill blue">
+            <div class="scale-pill ok">
               <div class="scale-pill-top">
                 <span class="scale-pill-val" id="kpi-fps">0</span>
                 <span class="scale-pill-tag">FPS</span>
               </div>
               <span class="scale-pill-desc" id="kpi-fps-sub">Target 30 &middot; 0 drop</span>
             </div>
-            <div class="scale-pill silver">
+            <div class="scale-pill blue">
               <div class="scale-pill-top">
                 <span class="scale-pill-val" id="kpi-kbps">0</span>
                 <span class="scale-pill-tag">KBPS</span>
               </div>
               <span class="scale-pill-desc" id="kpi-kbps-sub">Target 6000 CBR</span>
             </div>
-            <div class="scale-pill ok">
+            <div class="scale-pill silver">
               <div class="scale-pill-top">
                 <span class="scale-pill-val" id="kpi-rtt">--</span>
                 <span class="scale-pill-tag" id="kpi-rtt-tag">UPLOAD RTT</span>
@@ -113,39 +139,30 @@
           </div>
 
           <div class="spark-wrap">
-            <div class="spark-axis" aria-hidden="true">
+            <div class="spark-axis spark-axis-left" aria-hidden="true">
               <span id="chart-max">8000k</span>
               <span id="chart-mid">4000k</span>
               <span id="chart-min">0k</span>
             </div>
-            <canvas id="telemetry-chart" class="spark-canvas" width="760" height="108" aria-label="Broadcast bitrate, FPS, and audio telemetry chart"></canvas>
+            <canvas id="telemetry-chart" class="spark-canvas" width="760" height="96" aria-label="Broadcast bitrate, FPS, and audio telemetry chart"></canvas>
+            <div class="spark-axis spark-axis-right" aria-hidden="true">
+              <span>30fps</span>
+              <span>15fps</span>
+              <span>0</span>
+            </div>
           </div>
         </div>
       </section>
 
-      <!-- RIGHT STUDIO RAIL (19fr): Persistent Action Trio + Scene Presets + Segmented Panels -->
+      <!-- RIGHT STUDIO RAIL (19fr): Rule-of-One Go Live CTA + Segmented Tabs + Spacious Panels -->
       <aside class="rail-col" aria-label="Broadcast controls">
         <div class="card action-hero-card">
-          <div class="action-trio">
-            <button id="btn-go-live" class="btn-pill btn-primary" type="button">Go Live &middot; Upload</button>
-            <button id="btn-shield" class="btn-pill btn-pink" type="button">Shield &middot; F12</button>
-            <button id="btn-pick-window" class="btn-pill btn-ghost" type="button">Pick Window</button>
-            <button id="btn-restore-window" class="btn-pill btn-ghost" type="button" title="Restore previous Wayland portal capture token">Restore Source</button>
-          </div>
+          <button id="btn-go-live" class="btn-go-live" type="button">Go Live &middot; Upload</button>
 
-          <div class="scene-row" role="group" aria-label="Scene presets">
-            <button class="scene-btn" data-scene="screen_pip" type="button">Screen + PiP</button>
-            <button class="scene-btn" data-scene="fullscreen" type="button">Full Screen</button>
-            <button class="scene-btn" data-scene="shield" type="button">Shield Slate</button>
-            <button class="scene-btn active" data-scene="standby" type="button">Standby</button>
-          </div>
-
-          <div class="rail-subrow">
-            <div class="seg-control" role="tablist" aria-label="Studio sections">
-              <button class="seg-btn" role="tab" data-tab="connect" aria-selected="true" type="button">Connect</button>
-              <button class="seg-btn" role="tab" data-tab="studio" aria-selected="false" type="button">Studio</button>
-              <button class="seg-btn" role="tab" data-tab="cpm" aria-selected="false" type="button">CP/M</button>
-            </div>
+          <div class="seg-control" role="tablist" aria-label="Studio sections">
+            <button class="seg-btn" role="tab" data-tab="connect" aria-selected="true" type="button">Connect</button>
+            <button class="seg-btn" role="tab" data-tab="studio" aria-selected="false" type="button">Studio</button>
+            <button class="seg-btn" role="tab" data-tab="cpm" aria-selected="false" type="button">CP/M</button>
           </div>
         </div>
 
@@ -156,7 +173,7 @@
               <span class="field-label">Broadcast Destination</span>
               <span class="field-hint" id="preflight-advice">Upload Live Ready</span>
             </div>
-            <div class="pill-choice-row proto-choice-row" id="proto-choices">
+            <div class="seg-track proto-choice-row" id="proto-choices">
               <button class="choice-pill active" data-proto="upload" type="button">Upload Live</button>
               <button class="choice-pill" data-proto="rtmps" type="button">YT RTMPS</button>
               <button class="choice-pill" data-proto="hls" type="button">YT HLS</button>
@@ -167,7 +184,7 @@
           <div class="transport-badges" id="transport-badges">
             <span class="tx-badge" id="badge-ingest-role">ROLE IDLE</span>
             <span class="tx-badge" id="badge-primary-tx">PRI 0 KB</span>
-            <span class="tx-badge" id="badge-backup-tx">BAK 0 KB</span>
+            <span class="tx-badge" id="badge-backup-tx">SEGS 0 &middot; CMAF</span>
           </div>
 
           <!-- UPLOAD ACCOUNT LIVE PANEL (Default) -->
@@ -200,9 +217,9 @@
               </div>
             </div>
 
-            <div class="field-group">
+            <div class="field-group account-box">
               <div class="field-row-head">
-                <span class="field-label">Link Your Upload Account (0600)</span>
+                <span class="field-label">Upload Account &amp; Server (0600)</span>
                 <div class="mini-actions">
                   <button id="btn-upload-mode-key" class="chip-btn active" type="button">API Key</button>
                   <button id="btn-upload-mode-reg" class="chip-btn" type="button">New Channel</button>
@@ -227,6 +244,7 @@
               <h3 class="section-title">YouTube Dual-Path Ingest</h3>
               <div class="mini-actions">
                 <button id="btn-probe" class="chip-btn" type="button">Test RTT</button>
+                <button id="btn-failover" class="chip-btn" type="button">Failover Probe</button>
                 <button id="btn-open-yt" class="chip-btn" type="button">YouTube Studio</button>
               </div>
             </div>
@@ -254,7 +272,7 @@
               </div>
             </div>
 
-            <div class="field-group">
+            <div class="field-group account-box">
               <div class="field-row-head">
                 <span class="field-label">YouTube Stream Key Vault (0600)</span>
                 <span class="field-hint mono-val" id="vault-status-text">Not Set</span>
@@ -272,28 +290,23 @@
             </div>
           </div>
 
-          <div class="field-group">
+          <div class="field-group bitrate-footer">
             <div class="field-row-head">
               <span class="field-label">CBR Video Bitrate</span>
               <span class="field-hint">Closed GOP &middot; 2.00s IDR</span>
             </div>
-            <div class="pill-choice-row" id="bitrate-choices">
+            <div class="seg-track" id="bitrate-choices">
               <button class="choice-pill" data-kbps="4500" type="button">4500 kbps</button>
               <button class="choice-pill active" data-kbps="6000" type="button">6000 kbps</button>
               <button class="choice-pill" data-kbps="8000" type="button">8000 kbps</button>
             </div>
-          </div>
-
-          <div class="footer-action-row">
-            <button id="btn-rec" class="btn-pill btn-subtle-sm" type="button">Record Local .ts</button>
-            <button id="btn-failover" class="btn-pill btn-subtle-sm" type="button">Failover Probe</button>
           </div>
         </section>
 
         <!-- TAB 2: STUDIO -->
         <section id="tab-studio" class="card panel-body hidden" role="tabpanel">
           <div class="section-head">
-            <h3 class="section-title">Audio Mixer &amp; Camera Studio</h3>
+            <h3 class="section-title">Audio Console</h3>
             <div class="mini-actions">
               <button id="btn-preset-all" class="chip-btn" type="button">All On</button>
               <button id="btn-preset-voice" class="chip-btn" type="button">Voice</button>
@@ -304,28 +317,46 @@
           <div class="mixer-channel">
             <div class="ch-head">
               <label class="ch-toggle">
-                <input id="chk-mic" type="checkbox" checked>
+                <input id="chk-mic" class="hw-switch" type="checkbox" checked>
                 <span class="ch-name">Microphone</span>
               </label>
-              <span class="mono-val" id="lbl-mic-gain">100%</span>
+              <span class="mono-val gain-readout" id="lbl-mic-gain">100%</span>
             </div>
-            <input id="rng-mic-gain" class="studio-range" type="range" min="0" max="150" value="100" aria-label="Microphone gain">
+            <div class="fader-wrap">
+              <progress id="prog-mic-gain" class="fader-fill" max="150" value="100" aria-hidden="true"></progress>
+              <input id="rng-mic-gain" class="studio-range" type="range" min="0" max="150" value="100" aria-label="Microphone gain">
+            </div>
+            <div class="fader-ticks" aria-hidden="true">
+              <span>0%</span><span>50%</span><span>100%</span><span>150%</span>
+            </div>
           </div>
 
           <div class="mixer-channel">
             <div class="ch-head">
               <label class="ch-toggle">
-                <input id="chk-desk" type="checkbox" checked>
+                <input id="chk-desk" class="hw-switch" type="checkbox" checked>
                 <span class="ch-name">Desktop / Zoe Audio</span>
               </label>
-              <span class="mono-val" id="lbl-desk-gain">100%</span>
+              <span class="mono-val gain-readout" id="lbl-desk-gain">100%</span>
             </div>
-            <input id="rng-desk-gain" class="studio-range" type="range" min="0" max="150" value="100" aria-label="Desktop audio gain">
+            <div class="fader-wrap">
+              <progress id="prog-desk-gain" class="fader-fill" max="150" value="100" aria-hidden="true"></progress>
+              <input id="rng-desk-gain" class="studio-range" type="range" min="0" max="150" value="100" aria-label="Desktop audio gain">
+            </div>
+            <div class="fader-ticks" aria-hidden="true">
+              <span>0%</span><span>50%</span><span>100%</span><span>150%</span>
+            </div>
           </div>
 
-          <div class="vu-strip">
+          <div class="vu-card">
+            <div class="vu-head">
+              <span class="field-label">Master Output Bus</span>
+              <span id="vu-text" class="mono-val">-60.0 dB</span>
+            </div>
             <progress id="vu-fill" class="vu-progress" max="100" value="0" aria-label="Audio output VU level"></progress>
-            <span id="vu-text" class="mono-val">-60.0 dB</span>
+            <div class="vu-scale" aria-hidden="true">
+              <span>-60</span><span>-36</span><span>-24</span><span>-12</span><span>-6</span><span>0 dB</span>
+            </div>
           </div>
 
           <div class="divider"></div>
@@ -333,26 +364,27 @@
           <div class="pip-block">
             <div class="ch-head">
               <label class="ch-toggle">
-                <input id="chk-cam" type="checkbox">
+                <input id="chk-cam" class="hw-switch" type="checkbox">
                 <span class="ch-name">Webcam PiP (HP HD Camera)</span>
               </label>
               <span id="lbl-cam-led" class="led-badge">LED OFF</span>
             </div>
 
             <div class="pip-controls-row">
-              <div class="pip-pad" aria-label="Webcam corner position">
+              <div class="pip-pad pip-size-md" id="pip-stage" aria-label="Webcam corner position">
                 <button class="pad-cell" data-corner="tl" type="button">TL</button>
                 <button class="pad-cell" data-corner="tr" type="button">TR</button>
                 <button class="pad-cell" data-corner="bl" type="button">BL</button>
                 <button class="pad-cell active" data-corner="br" type="button">BR</button>
               </div>
               <div class="pip-size-col">
-                <span class="field-label">PiP Size</span>
-                <div class="pill-choice-row" id="pip-size-choices">
+                <span class="field-label">Frame Scale</span>
+                <div class="seg-track" id="pip-size-choices">
                   <button class="choice-pill" data-size="sm" type="button">S</button>
                   <button class="choice-pill active" data-size="md" type="button">M</button>
                   <button class="choice-pill" data-size="lg" type="button">L</button>
                 </div>
+                <span class="field-hint pip-hint-left">Hardware LED turns off when disabled</span>
               </div>
             </div>
           </div>
@@ -362,7 +394,7 @@
           <div class="field-group">
             <div class="ch-head">
               <label class="ch-toggle">
-                <input id="chk-hud" type="checkbox" checked>
+                <input id="chk-hud" class="hw-switch" type="checkbox" checked>
                 <span class="ch-name">Lower-Third Broadcast Bar</span>
               </label>
             </div>
@@ -391,9 +423,15 @@
             <button class="chip-btn" data-cpm="HELP" type="button">HELP</button>
           </div>
 
-          <pre id="cpm-log" class="cpm-terminal" aria-live="polite"></pre>
+          <div class="cpm-shell">
+            <div class="cpm-shell-bar" aria-hidden="true">
+              <span>DRIVE A: &middot; 14 .COM BINARIES</span>
+              <span>BIOS 0x40..0x4C</span>
+            </div>
+            <pre id="cpm-log" class="cpm-terminal" aria-live="polite"></pre>
+          </div>
 
-          <div class="input-action-row">
+          <div class="input-action-row cpm-input-row">
             <span class="cpm-prompt">A&gt;</span>
             <input id="input-cpm" class="studio-input mono-input" type="text" placeholder="STATUS | SHIELD ON | MIXER ALL | REC ON | PIP TL LG" aria-label="CP/M command input">
             <button id="btn-run-cpm" class="btn-pill btn-subtle-sm" type="button">Run</button>

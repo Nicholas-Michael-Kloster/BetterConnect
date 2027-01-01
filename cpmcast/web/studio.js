@@ -11,6 +11,9 @@
   let toastTimer = null;
   let mjpegRetryCount = 0;
   let mjpegRetryTimer = null;
+  let mjpegWatchTimer = null;
+  const cmdHistory = [];
+  let cmdHistIdx = -1;
 
   const $ = (id) => document.getElementById(id);
 
@@ -34,7 +37,7 @@
     el.textContent = String(msg).trim().split("\n")[0].slice(0, 110);
     el.classList.remove("hidden");
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add("hidden"), 2800);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 2600);
   }
 
   function showAlert(msg) {
@@ -129,7 +132,7 @@
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const rect = canvas.getBoundingClientRect();
     const w = Math.max(200, Math.round(rect.width * dpr));
-    const h = Math.max(70, Math.round(rect.height * dpr));
+    const h = Math.max(66, Math.round(rect.height * dpr));
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
@@ -139,7 +142,7 @@
     ctx.clearRect(0, 0, w, h);
 
     const padX = 8 * dpr;
-    const padY = 10 * dpr;
+    const padY = 8 * dpr;
     const plotW = w - padX * 2;
     const plotH = h - padY * 2;
 
@@ -152,33 +155,57 @@
     if (midEl) midEl.textContent = `${Math.round(targetMax / 2)}k`;
     if (minEl) minEl.textContent = "0k";
 
-    // Subtle horizontal gridlines
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.07)";
+    // Horizontal reference gridlines
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.06)";
     ctx.lineWidth = 1 * dpr;
-    for (let i = 0; i <= 3; i++) {
-      const y = padY + (plotH * i) / 3;
+    for (let i = 0; i <= 2; i++) {
+      const y = padY + (plotH * i) / 2;
       ctx.beginPath();
       ctx.moveTo(padX, y);
       ctx.lineTo(w - padX, y);
       ctx.stroke();
     }
 
-    function plotSeries(vals, maxVal, strokeColor, fillTop) {
+    // Subtle dashed 30 FPS nominal lock line on right axis (30 / 33 => near top)
+    const fpsLockY = padY + plotH * (1 - 30 / 34);
+    ctx.save();
+    ctx.setLineDash([4 * dpr, 4 * dpr]);
+    ctx.strokeStyle = "rgba(129, 201, 149, 0.22)";
+    ctx.lineWidth = 1 * dpr;
+    ctx.beginPath();
+    ctx.moveTo(padX, fpsLockY);
+    ctx.lineTo(w - padX, fpsLockY);
+    ctx.stroke();
+    ctx.restore();
+
+    function plotSmoothSeries(vals, maxVal, strokeColor, fillTop, dotColor) {
       if (!vals || vals.length < 2) return;
       const n = vals.length;
-      ctx.beginPath();
+      const pts = [];
       for (let i = 0; i < n; i++) {
         const x = padX + (plotW * i) / (n - 1);
-        const norm = Math.max(0, Math.min(1, vals[i] / maxVal));
+        const norm = Math.max(0, Math.min(1, (Number(vals[i]) || 0) / maxVal));
         const y = padY + plotH * (1 - norm);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+        pts.push([x, y]);
       }
+
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < pts.length - 1; i++) {
+        const xc = (pts[i][0] + pts[i + 1][0]) / 2;
+        const yc = (pts[i][1] + pts[i + 1][1]) / 2;
+        ctx.quadraticCurveTo(pts[i][0], pts[i][1], xc, yc);
+      }
+      const last = pts[pts.length - 1];
+      ctx.lineTo(last[0], last[1]);
+
       ctx.strokeStyle = strokeColor;
-      ctx.lineWidth = 2 * dpr;
+      ctx.lineWidth = 1.9 * dpr;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
       ctx.stroke();
 
-      // Subtle translucent area fill
+      // Translucent optical fill underneath
       ctx.lineTo(padX + plotW, padY + plotH);
       ctx.lineTo(padX, padY + plotH);
       ctx.closePath();
@@ -187,11 +214,19 @@
       grad.addColorStop(1, "rgba(0, 0, 0, 0)");
       ctx.fillStyle = grad;
       ctx.fill();
+
+      // Live rightmost sample bead when non-zero
+      if (Number(vals[n - 1]) > 0) {
+        ctx.beginPath();
+        ctx.arc(last[0], last[1], 3.1 * dpr, 0, Math.PI * 2);
+        ctx.fillStyle = dotColor;
+        ctx.fill();
+      }
     }
 
-    plotSeries(history.fps || [], 35, "#81C995", "rgba(129, 201, 149, 0.14)");
-    plotSeries(history.audio || [], 100, "#F472B6", "rgba(244, 114, 182, 0.16)");
-    plotSeries(history.kbps || [], targetMax, "#60A5FA", "rgba(96, 165, 250, 0.22)");
+    plotSmoothSeries(history.fps || [], 34, "#81C995", "rgba(129, 201, 149, 0.12)", "#81C995");
+    plotSmoothSeries(history.audio || [], 100, "#F472B6", "rgba(244, 114, 182, 0.14)", "#F472B6");
+    plotSmoothSeries(history.kbps || [], targetMax, "#60A5FA", "rgba(96, 165, 250, 0.22)", "#93C5FD");
   }
 
   function syncDestinationPanels() {
@@ -311,7 +346,7 @@
       }
       $("preflight-advice").textContent = probeOk
         ? `Upload Live OK · ${upProbe.rtt_ms}ms`
-        : "Upload server offline (start upload-server)";
+        : "Upload server offline";
       $("kpi-rtt").textContent = probeOk ? `${upProbe.rtt_ms}ms` : "OFF";
       $("kpi-rtt-sub").textContent = handle ? `Upload @${handle}` : "Upload Direct Ingest";
     }
@@ -358,7 +393,8 @@
     const img = $("monitor-img");
     const poster = $("monitor-poster");
     if (!img || !poster) return;
-    if (img.complete && img.naturalWidth > 0) {
+    // Multipart MJPEG streams stay open so img.complete remains false; check naturalWidth directly.
+    if (img.naturalWidth > 0) {
       poster.classList.add("hidden");
     }
   }
@@ -375,14 +411,21 @@
       img.src = `/preview.mjpg?t=${encodeURIComponent(TOKEN)}${suffix}`;
     };
 
-    img.addEventListener("load", () => {
-      mjpegRetryCount = 0;
-      if (mjpegRetryTimer) {
-        clearTimeout(mjpegRetryTimer);
-        mjpegRetryTimer = null;
+    const markLiveFrame = () => {
+      if (img.naturalWidth > 0) {
+        mjpegRetryCount = 0;
+        if (mjpegRetryTimer) {
+          clearTimeout(mjpegRetryTimer);
+          mjpegRetryTimer = null;
+        }
+        if (poster) poster.classList.add("hidden");
       }
-      if (poster) poster.classList.add("hidden");
-    });
+    };
+
+    img.addEventListener("load", markLiveFrame);
+
+    if (mjpegWatchTimer) clearInterval(mjpegWatchTimer);
+    mjpegWatchTimer = setInterval(markLiveFrame, 150);
 
     img.addEventListener("error", () => {
       if (poster) poster.classList.remove("hidden");
@@ -452,12 +495,13 @@
       recPill.classList.add("hidden");
     }
 
-    // Monitor floating glass pills
+    // Monitor floating glass pills & tally frame glow
     $("hud-spec-text").textContent = `${eng.resolution || "1920x1080"} · ${eng.fps || 0} FPS`;
     $("hud-dot").classList.toggle("live", Boolean(eng.live));
     $("hud-source-text").textContent = eng.screen_label || "Obsidian Standby Canvas";
     $("hud-shield-pill").classList.toggle("hidden", !eng.shield);
     $("monitor-frame").classList.toggle("shield-border", Boolean(eng.shield));
+    $("monitor-frame").classList.toggle("live-border", Boolean(eng.live && !eng.shield));
     const upPill = $("hud-uptime-pill");
     upPill.classList.toggle("hidden", !eng.live);
     if (eng.live) {
@@ -475,7 +519,7 @@
       ? String(eng.transport_mode || "live").toUpperCase()
       : "STANDBY";
 
-    // Primary Action Trio + Scene Presets
+    // Primary Go Live CTA + Deck Controls + Scene Presets
     const btnLive = $("btn-go-live");
     btnLive.textContent = eng.live ? "Stop Live" : (selectedProto === "upload" ? "Go Live · Upload" : "Go Live");
     btnLive.classList.toggle("is-live", Boolean(eng.live));
@@ -520,7 +564,7 @@
 
     // Recording button
     const btnRec = $("btn-rec");
-    btnRec.textContent = eng.recording ? `Stop REC (${eng.recording_mb} MB)` : "Record Local .ts";
+    btnRec.textContent = eng.recording ? `Stop REC (${eng.recording_mb} MB)` : "Record .ts";
     btnRec.classList.toggle("is-rec", Boolean(eng.recording));
 
     // Bitrate pill highlight
@@ -542,7 +586,7 @@
       $("vault-status-text").textContent = "Not Set";
     }
 
-    // Studio Mixer sync
+    // Studio Mixer sync (switches + machined fader progress fill)
     $("chk-mic").checked = Boolean(eng.mic);
     $("chk-desk").checked = Boolean(eng.desktop);
     $("chk-cam").checked = Boolean(eng.camera);
@@ -550,8 +594,14 @@
 
     const mg = Math.round((eng.mic_gain ?? 1.0) * 100);
     const dg = Math.round((eng.desk_gain ?? 1.0) * 100);
-    if (document.activeElement !== $("rng-mic-gain")) $("rng-mic-gain").value = String(mg);
-    if (document.activeElement !== $("rng-desk-gain")) $("rng-desk-gain").value = String(dg);
+    if (document.activeElement !== $("rng-mic-gain")) {
+      $("rng-mic-gain").value = String(mg);
+      if ($("prog-mic-gain")) $("prog-mic-gain").value = mg;
+    }
+    if (document.activeElement !== $("rng-desk-gain")) {
+      $("rng-desk-gain").value = String(dg);
+      if ($("prog-desk-gain")) $("prog-desk-gain").value = dg;
+    }
     $("lbl-mic-gain").textContent = `${mg}%`;
     $("lbl-desk-gain").textContent = `${dg}%`;
 
@@ -562,6 +612,11 @@
     led.textContent = eng.camera_led_on ? "LED LIVE" : "LED OFF";
     led.classList.toggle("on", Boolean(eng.camera_led_on));
 
+    const pipStage = $("pip-stage");
+    if (pipStage) {
+      pipStage.classList.remove("pip-size-sm", "pip-size-md", "pip-size-lg");
+      pipStage.classList.add(`pip-size-${eng.pip_size || "md"}`);
+    }
     document.querySelectorAll(".pad-cell").forEach((b) => {
       b.classList.toggle("active", b.dataset.corner === eng.pip_corner);
     });
@@ -581,21 +636,22 @@
     if (eng.history) drawSparkline(eng.history);
   }
 
-  function initTabs() {
+  function selectTab(target) {
     const btns = document.querySelectorAll(".seg-btn");
     const panels = {
       connect: $("tab-connect"),
       studio: $("tab-studio"),
       cpm: $("tab-cpm"),
     };
-    btns.forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const target = btn.dataset.tab;
-        btns.forEach((b) => b.setAttribute("aria-selected", String(b === btn)));
-        Object.entries(panels).forEach(([k, el]) => {
-          el.classList.toggle("hidden", k !== target);
-        });
-      });
+    btns.forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === target)));
+    Object.entries(panels).forEach(([k, el]) => {
+      if (el) el.classList.toggle("hidden", k !== target);
+    });
+  }
+
+  function initTabs() {
+    document.querySelectorAll(".seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => selectTab(btn.dataset.tab));
     });
   }
 
@@ -627,7 +683,9 @@
     $("btn-shield").addEventListener("click", () => runCpm("SHIELD TOGGLE"));
     $("btn-pick-window").addEventListener("click", () => runCpm("WINDOW"));
     $("btn-restore-window").addEventListener("click", () => studioAction("restore_window"));
-    $("btn-failover").addEventListener("click", () => runCpm("YT FAILOVER"));
+    if ($("btn-failover")) {
+      $("btn-failover").addEventListener("click", () => runCpm("YT FAILOVER"));
+    }
     $("btn-rec").addEventListener("click", () => studioAction("rec_toggle"));
 
     document.querySelectorAll(".scene-btn").forEach((b) => {
@@ -808,14 +866,18 @@
     $("chk-hud").addEventListener("change", () => studioAction("overlay_toggle"));
 
     $("rng-mic-gain").addEventListener("input", (e) => {
-      $("lbl-mic-gain").textContent = `${e.target.value}%`;
+      const v = Number(e.target.value);
+      $("lbl-mic-gain").textContent = `${v}%`;
+      if ($("prog-mic-gain")) $("prog-mic-gain").value = v;
     });
     $("rng-mic-gain").addEventListener("change", (e) => {
       studioAction("mic_gain", { value: Number(e.target.value) / 100.0 });
     });
 
     $("rng-desk-gain").addEventListener("input", (e) => {
-      $("lbl-desk-gain").textContent = `${e.target.value}%`;
+      const v = Number(e.target.value);
+      $("lbl-desk-gain").textContent = `${v}%`;
+      if ($("prog-desk-gain")) $("prog-desk-gain").value = v;
     });
     $("rng-desk-gain").addEventListener("change", (e) => {
       studioAction("desk_gain", { value: Number(e.target.value) / 100.0 });
@@ -839,7 +901,7 @@
       studioAction("overlay_text", { text: $("input-overlay").value });
     });
 
-    // CP/M Console
+    // CP/M Console with Up/Down command history
     document.querySelectorAll(".com-chips .chip-btn").forEach((b) => {
       b.addEventListener("click", () => runCpm(b.dataset.cpm));
     });
@@ -847,19 +909,37 @@
       const inp = $("input-cpm");
       const cmd = inp.value.trim();
       if (!cmd) return;
+      cmdHistory.push(cmd);
+      if (cmdHistory.length > 50) cmdHistory.shift();
+      cmdHistIdx = cmdHistory.length;
       inp.value = "";
       runCpm(cmd);
     };
     $("btn-run-cpm").addEventListener("click", runInputCpm);
     $("input-cpm").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") runInputCpm();
+      const inp = $("input-cpm");
+      if (e.key === "Enter") {
+        runInputCpm();
+      } else if (e.key === "ArrowUp" && cmdHistory.length > 0) {
+        e.preventDefault();
+        cmdHistIdx = Math.max(0, cmdHistIdx - 1);
+        inp.value = cmdHistory[cmdHistIdx] || "";
+      } else if (e.key === "ArrowDown" && cmdHistory.length > 0) {
+        e.preventDefault();
+        cmdHistIdx = Math.min(cmdHistory.length, cmdHistIdx + 1);
+        inp.value = cmdHistIdx < cmdHistory.length ? cmdHistory[cmdHistIdx] : "";
+      }
     });
 
-    // Global F12 Privacy Shield shortcut
+    // Keyboard shortcuts: F12 Privacy Shield, Ctrl+1/2/3 Tabs
     window.addEventListener("keydown", (e) => {
       if (e.key === "F12") {
         e.preventDefault();
         runCpm("SHIELD TOGGLE");
+      } else if (e.ctrlKey && !e.shiftKey && !e.altKey) {
+        if (e.key === "1") { e.preventDefault(); selectTab("connect"); }
+        else if (e.key === "2") { e.preventDefault(); selectTab("studio"); }
+        else if (e.key === "3") { e.preventDefault(); selectTab("cpm"); }
       }
     });
   }
