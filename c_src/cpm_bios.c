@@ -52,16 +52,96 @@ static void json_escape(const char *src, char *dst, size_t cap) {
     dst[j] = '\0';
 }
 
-/* Minimal deterministic JSON key extractor for BIOS telemetry integers & message string */
-static bool json_get_int(const char *json, const char *key, long *out) {
-    char pat[96];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
+/* Key-aware JSON scanner skipping string literal values and nested objects */
+static const char *json_skip_ws(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        p++;
+    }
+    return p;
+}
+
+static const char *json_find_key(const char *json, const char *key) {
+    if (!json || !key) return NULL;
+    size_t key_len = strlen(key);
+    int depth = 0;
+    const char *p = json;
+
+    while (*p != '\0') {
+        char c = *p;
+        if (c == '{' || c == '[') {
+            depth++;
+            p++;
+            continue;
+        }
+        if (c == '}' || c == ']') {
+            if (depth > 0) depth--;
+            p++;
+            continue;
+        }
+        if (c == '"') {
+            p++;
+            const char *str_start = p;
+            bool has_escape = false;
+            while (*p != '\0' && *p != '"') {
+                if (*p == '\\' && p[1] != '\0') {
+                    has_escape = true;
+                    p += 2;
+                } else {
+                    p++;
+                }
+            }
+            const char *str_end = p;
+            if (*p == '"') {
+                p++;
+            } else {
+                break;
+            }
+            const char *after = json_skip_ws(p);
+            if (*after == ':' && depth == 1 && !has_escape) {
+                size_t tok_len = (size_t)(str_end - str_start);
+                if (tok_len == key_len && memcmp(str_start, key, key_len) == 0) {
+                    return json_skip_ws(after + 1);
+                }
+            }
+            p = after;
+            continue;
+        }
+        p++;
+    }
+    return NULL;
+}
+
+static bool json_get_bool(const char *json, const char *key, bool *out) {
+    const char *p = json_find_key(json, key);
     if (!p) return false;
-    p += strlen(pat);
-    while (*p == ' ' || *p == '\t' || *p == ':') p++;
-    if (*p == 't') { *out = 1; return true; }
-    if (*p == 'f') { *out = 0; return true; }
+    if (strncmp(p, "true", 4) == 0 && !isalnum((unsigned char)p[4]) && p[4] != '_') {
+        *out = true;
+        return true;
+    }
+    if (strncmp(p, "false", 5) == 0 && !isalnum((unsigned char)p[5]) && p[5] != '_') {
+        *out = false;
+        return true;
+    }
+    char *end = NULL;
+    long v = strtol(p, &end, 10);
+    if (end != p) {
+        *out = (v != 0);
+        return true;
+    }
+    return false;
+}
+
+static bool json_get_int(const char *json, const char *key, long *out) {
+    const char *p = json_find_key(json, key);
+    if (!p) return false;
+    if (strncmp(p, "true", 4) == 0 && !isalnum((unsigned char)p[4]) && p[4] != '_') {
+        *out = 1;
+        return true;
+    }
+    if (strncmp(p, "false", 5) == 0 && !isalnum((unsigned char)p[5]) && p[5] != '_') {
+        *out = 0;
+        return true;
+    }
     char *end = NULL;
     long v = strtol(p, &end, 10);
     if (end == p) return false;
@@ -70,24 +150,23 @@ static bool json_get_int(const char *json, const char *key, long *out) {
 }
 
 static bool json_get_string(const char *json, const char *key, char *out, size_t cap) {
-    char pat[96];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
-    if (!p) return false;
-    p += strlen(pat);
-    while (*p == ' ' || *p == '\t' || *p == ':') p++;
-    if (*p != '"') return false;
+    const char *p = json_find_key(json, key);
+    if (!p || *p != '"' || cap == 0u) return false;
     p++;
     size_t j = 0;
-    while (*p != '\0' && *p != '"' && j + 1u < cap) {
+    while (*p != '\0' && *p != '"') {
+        char ch;
         if (*p == '\\' && p[1] != '\0') {
             p++;
-            if (*p == 'n') out[j++] = '\n';
-            else if (*p == 'r') out[j++] = '\r';
-            else if (*p == 't') out[j++] = '\t';
-            else out[j++] = *p;
+            if (*p == 'n') ch = '\n';
+            else if (*p == 'r') ch = '\r';
+            else if (*p == 't') ch = '\t';
+            else ch = *p;
         } else {
-            out[j++] = *p;
+            ch = *p;
+        }
+        if (j + 1u < cap) {
+            out[j++] = ch;
         }
         p++;
     }
@@ -96,17 +175,42 @@ static bool json_get_string(const char *json, const char *key, char *out, size_t
 }
 
 static void apply_telemetry_from_json(cpm_env_t *env, const char *json) {
+    bool b = false;
     long v = 0;
     uint8_t bits = 0u;
-    if (json_get_int(json, "live", &v) && v) bits |= BC_ST_LIVE;
-    if (json_get_int(json, "shield", &v) && v) bits |= BC_ST_SHIELD;
-    if (json_get_int(json, "mic", &v) && v) bits |= BC_ST_MIC;
-    if (json_get_int(json, "desktop", &v) && v) bits |= BC_ST_DESK;
-    if (json_get_int(json, "camera", &v) && v) bits |= BC_ST_CAM;
-    if (json_get_int(json, "primary_ok", &v) && v) bits |= BC_ST_PRIMARY_OK;
-    if (json_get_int(json, "backup_ok", &v) && v) bits |= BC_ST_BACKUP_OK;
-    if (json_get_int(json, "guard_tripped", &v) && v) bits |= BC_ST_GUARD_TRIP;
+    if (json_get_bool(json, "live", &b) && b) bits |= BC_ST_LIVE;
+    if (json_get_bool(json, "shield", &b) && b) bits |= BC_ST_SHIELD;
+    if (json_get_bool(json, "mic", &b) && b) bits |= BC_ST_MIC;
+    if (json_get_bool(json, "desktop", &b) && b) bits |= BC_ST_DESK;
+    if (json_get_bool(json, "camera", &b) && b) bits |= BC_ST_CAM;
+    if (json_get_bool(json, "primary_ok", &b) && b) bits |= BC_ST_PRIMARY_OK;
+    if (json_get_bool(json, "backup_ok", &b) && b) bits |= BC_ST_BACKUP_OK;
+    if (json_get_bool(json, "guard_tripped", &b) && b) bits |= BC_ST_GUARD_TRIP;
     env->status_bits = bits;
+
+    uint8_t ext = 0u;
+    if (json_get_bool(json, "recording", &b) && b) ext |= BC_EXT_RECORDING;
+    if (json_get_bool(json, "dnd_locked", &b) && b) ext |= BC_EXT_DND_LOCKED;
+    if (json_get_bool(json, "vault_ready", &b) && b) ext |= BC_EXT_VAULT_READY;
+    if (json_get_bool(json, "encoder_hw", &b) && b) ext |= BC_EXT_ENCODER_HW;
+    if (json_get_bool(json, "screen_attached", &b) && b) ext |= BC_EXT_SCREEN_ATTACHED;
+    env->ext_status_bits = ext;
+
+    char sval[32];
+    uint8_t corner = env->pip_state & BC_PIP_CORNER_MASK;
+    uint8_t size_bits = (uint8_t)((env->pip_state & BC_PIP_SIZE_MASK) >> BC_PIP_SIZE_SHIFT);
+    if (json_get_string(json, "pip_corner", sval, sizeof(sval))) {
+        if (strcasecmp(sval, "tl") == 0) corner = 0u;
+        else if (strcasecmp(sval, "tr") == 0) corner = 1u;
+        else if (strcasecmp(sval, "bl") == 0) corner = 2u;
+        else if (strcasecmp(sval, "br") == 0) corner = 3u;
+    }
+    if (json_get_string(json, "pip_size", sval, sizeof(sval))) {
+        if (strcasecmp(sval, "sm") == 0 || strcasecmp(sval, "s") == 0) size_bits = 0u;
+        else if (strcasecmp(sval, "md") == 0 || strcasecmp(sval, "m") == 0) size_bits = 1u;
+        else if (strcasecmp(sval, "lg") == 0 || strcasecmp(sval, "l") == 0) size_bits = 2u;
+    }
+    env->pip_state = (uint8_t)((corner & 0x03u) | ((size_bits & 0x03u) << BC_PIP_SIZE_SHIFT));
 
     if (json_get_int(json, "fps", &v)) {
         if (v < 0) v = 0;
@@ -153,7 +257,7 @@ static bool bios_ipc_call(cpm_env_t *env, const char *cmd_name, const char *arg)
     }
 
     struct timeval tv;
-    tv.tv_sec = 4;
+    tv.tv_sec = 6;
     tv.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -198,6 +302,50 @@ static bool bios_ipc_call(cpm_env_t *env, const char *cmd_name, const char *arg)
     env->ipc_connected = true;
     apply_telemetry_from_json(env, resp);
     return true;
+}
+
+static bool parse_pip_layout_arg(cpm_env_t *env, const char *arg) {
+    uint8_t corner = env->pip_state & BC_PIP_CORNER_MASK;
+    uint8_t size_bits = (uint8_t)((env->pip_state & BC_PIP_SIZE_MASK) >> BC_PIP_SIZE_SHIFT);
+    bool matched_any = false;
+    if (!arg) return false;
+    const char *p = arg;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') p++;
+        if (*p == '\0') break;
+        char tok[16];
+        size_t ti = 0;
+        while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != ',') {
+            if (ti + 1u < sizeof(tok)) {
+                tok[ti++] = (char)toupper((unsigned char)*p);
+            }
+            p++;
+        }
+        tok[ti] = '\0';
+        if (strcmp(tok, "TL") == 0) { corner = 0u; matched_any = true; }
+        else if (strcmp(tok, "TR") == 0) { corner = 1u; matched_any = true; }
+        else if (strcmp(tok, "BL") == 0) { corner = 2u; matched_any = true; }
+        else if (strcmp(tok, "BR") == 0) { corner = 3u; matched_any = true; }
+        else if (strcmp(tok, "S") == 0 || strcmp(tok, "SM") == 0 || strcmp(tok, "SMALL") == 0) { size_bits = 0u; matched_any = true; }
+        else if (strcmp(tok, "M") == 0 || strcmp(tok, "MD") == 0 || strcmp(tok, "MEDIUM") == 0) { size_bits = 1u; matched_any = true; }
+        else if (strcmp(tok, "L") == 0 || strcmp(tok, "LG") == 0 || strcmp(tok, "LARGE") == 0) { size_bits = 2u; matched_any = true; }
+        else { return false; }
+    }
+    if (!matched_any) return false;
+    env->pip_state = (uint8_t)((corner & 0x03u) | ((size_bits & 0x03u) << BC_PIP_SIZE_SHIFT));
+    return true;
+}
+
+static const char *pip_corner_str(uint8_t pip_state) {
+    static const char *const corners[4] = {"TL", "TR", "BL", "BR"};
+    return corners[pip_state & BC_PIP_CORNER_MASK];
+}
+
+static const char *pip_size_str(uint8_t pip_state) {
+    uint8_t sz = (uint8_t)((pip_state & BC_PIP_SIZE_MASK) >> BC_PIP_SIZE_SHIFT);
+    if (sz == 0u) return "SM";
+    if (sz == 1u) return "MD";
+    return "LG";
 }
 
 static void handle_local_fallback(cpm_env_t *env, uint8_t cmd_id, const char *cmd_name) {
@@ -280,6 +428,36 @@ static void handle_local_fallback(cpm_env_t *env, uint8_t cmd_id, const char *cm
             env->status_bits |= (BC_ST_MIC | BC_ST_DESK | BC_ST_CAM);
             set_resp(env, "BIOS: ALL INPUTS ENGAGED (MIC=ON DESK=ON CAM=ON)\r\n");
             break;
+        case BC_CMD_REC_START:
+            env->ext_status_bits |= BC_EXT_RECORDING;
+            set_resp(env, "BIOS[SIM]: REC STARTED (LOCAL MPEG-TS)\r\n");
+            break;
+        case BC_CMD_REC_STOP:
+            env->ext_status_bits &= (uint8_t)~BC_EXT_RECORDING;
+            set_resp(env, "BIOS[SIM]: REC STOPPED\r\n");
+            break;
+        case BC_CMD_REC_STATUS:
+            set_resp(env, (env->ext_status_bits & BC_EXT_RECORDING)
+                              ? "BIOS[SIM]: REC ACTIVE\r\n"
+                              : "BIOS[SIM]: REC IDLE\r\n");
+            break;
+        case BC_CMD_PIP_LAYOUT: {
+            if (!parse_pip_layout_arg(env, env->arg_buf)) {
+                set_resp(env, "PIP USAGE: PIP [TL|TR|BL|BR] [S|M|L]\r\n");
+                break;
+            }
+            char buf[128];
+            snprintf(buf, sizeof(buf), "BIOS[SIM]: PIP LAYOUT -> %s %s\r\n",
+                     pip_corner_str(env->pip_state), pip_size_str(env->pip_state));
+            set_resp(env, buf);
+            break;
+        }
+        case BC_CMD_PROBE:
+            set_resp(env, "BIOS[SIM]: PROBE OFFLINE (ATTACH MEDIA ENGINE FOR 4-POP TLS RTT)\r\n");
+            break;
+        case BC_CMD_RESTORE_WINDOW:
+            set_resp(env, "BIOS[SIM]: RESTORE WINDOW REQUESTED (ATTACH MEDIA ENGINE FOR PORTAL)\r\n");
+            break;
         default: {
             char buf[384];
             snprintf(buf, sizeof(buf), "BIOS[OFFLINE]: %s (%.240s)\r\n", cmd_name, env->arg_buf);
@@ -356,6 +534,12 @@ static const char *cmd_id_to_name(uint8_t cmd_id) {
         case BC_CMD_DIR_LIST: return "dir";
         case BC_CMD_YT_STATUS: return "yt_status";
         case BC_CMD_DISPATCH_ARG: return "dispatch_arg";
+        case BC_CMD_REC_START: return "rec_start";
+        case BC_CMD_REC_STOP: return "rec_stop";
+        case BC_CMD_REC_STATUS: return "rec_status";
+        case BC_CMD_PIP_LAYOUT: return "pip_layout";
+        case BC_CMD_PROBE: return "probe";
+        case BC_CMD_RESTORE_WINDOW: return "restore_window";
         default: return "unknown";
     }
 }
@@ -371,6 +555,8 @@ static uint8_t bios_port_in(z80_cpu_t *cpu, uint8_t port, void *ctx) {
         case PORT_BC_DROPPED: return env->dropped;
         case PORT_BC_TRANSPORT: return env->transport_mode;
         case PORT_BC_AUDIO_PEAK: return env->audio_peak;
+        case PORT_BC_EXT_STATUS: return env->ext_status_bits;
+        case PORT_BC_PIP_STATE: return env->pip_state;
         case PORT_BC_RESP_BYTE:
             if (env->resp_pos < env->resp_len) {
                 return (uint8_t)env->resp_buf[env->resp_pos++];
@@ -411,12 +597,14 @@ static void bios_port_out(z80_cpu_t *cpu, uint8_t port, uint8_t val, void *ctx) 
     if (port == PORT_BC_CMD) {
         if (val == BC_CMD_DIR_LIST) {
             populate_dir_listing(env);
-            return;
+        } else {
+            const char *cname = cmd_id_to_name(val);
+            if (!bios_ipc_call(env, cname, env->arg_buf)) {
+                handle_local_fallback(env, val, cname);
+            }
         }
-        const char *cname = cmd_id_to_name(val);
-        if (!bios_ipc_call(env, cname, env->arg_buf)) {
-            handle_local_fallback(env, val, cname);
-        }
+        env->arg_len = 0u;
+        env->arg_buf[0] = '\0';
     }
 }
 
@@ -492,6 +680,8 @@ void cpm_env_init(cpm_env_t *env, const char *disk_a_dir, const char *ipc_socket
         snprintf(env->ipc_socket_path, sizeof(env->ipc_socket_path), "%s", ipc_socket_path);
     }
     env->status_bits = BC_ST_MIC | BC_ST_DESK;
+    env->ext_status_bits = 0u;
+    env->pip_state = BC_PIP_DEFAULT_STATE;
 }
 
 void cpm_setup_memory(z80_cpu_t *cpu, cpm_env_t *env) {

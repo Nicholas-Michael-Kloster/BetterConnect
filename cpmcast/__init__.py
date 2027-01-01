@@ -1,6 +1,6 @@
-"""CPM-CAST: CP/M-80 Broadcast Operating System for YouTube Live."""
+"""BetterConnect (CPM-CAST 2.2): CP/M-80 Broadcast Operating System for YouTube Live."""
 
-__version__ = "1.0.0"
+__version__ = "2.2.0"
 
 CONSTITUTIONAL_INVARIANTS = {
     "advisory_only": True,
@@ -11,3 +11,5 @@ CONSTITUTIONAL_INVARIANTS = {
     "zoe_clone_claimed": False,
     "l5_agi_qualified": False,
 }
+
+__all__ = ["__version__", "CONSTITUTIONAL_INVARIANTS"]

@@ -1,9 +1,11 @@
-"""BetterConnect v2.0 Media Engine: locked 1080p30 I420, MJPEG preview bus, gain sliders, 4-corner PiP, local .ts REC, and AF_UNIX BIOS IPC."""
+"""BetterConnect v2.2 Media Engine: locked 1080p30 I420, MJPEG preview bus, gain sliders, 4-corner PiP, local .ts REC, and AF_UNIX BIOS IPC."""
 
 from __future__ import annotations
 
 import collections
+import ctypes
 import datetime
+import inspect
 import json
 import math
 import os
@@ -29,12 +31,173 @@ from .config import (
     load_stream_key,
     save_config,
 )
+from .preflight import run_youtube_preflight
 from .privacy_guard import PrivacyGuard
 from .wayland_portal import WaylandScreenCastPortal
 from .youtube_transport import YouTubeHlsIngest, YouTubeRtmpsDualIngest
 
 
 Gst.init(None)
+
+VALID_SCENES = ("standby", "screen_pip", "fullscreen", "shield")
+VALID_ENCODER_PREFS = ("auto", "x264", "vaapi")
+
+try:
+    _pycapsule_get_ptr = ctypes.pythonapi.PyCapsule_GetPointer
+    _pycapsule_get_ptr.argtypes = [ctypes.py_object, ctypes.c_char_p]
+    _pycapsule_get_ptr.restype = ctypes.c_void_p
+    _libgobject = ctypes.CDLL("libgobject-2.0.so.0")
+    _g_object_set = _libgobject.g_object_set
+    _libgstreamer = ctypes.CDLL("libgstreamer-1.0.so.0")
+    _gst_element_set_state_fn = _libgstreamer.gst_element_set_state
+    _gst_element_set_state_fn.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    _gst_element_set_state_fn.restype = ctypes.c_int
+except Exception:
+    _pycapsule_get_ptr = None
+    _g_object_set = None
+    _gst_element_set_state_fn = None
+
+
+def _gst_set_property(obj: Any, prop: str, value: Any) -> None:
+    """Set a GObject property with the Python GIL released via ctypes when supported.
+
+    Prevents PyGObject GIL <-> GST_OBJECT_LOCK inversion deadlocks when GStreamer
+    streaming threads drop Python-created GdkPixbuf toggle-refs while holding element locks.
+    """
+    if _g_object_set is not None and _pycapsule_get_ptr is not None and hasattr(obj, "__gpointer__"):
+        try:
+            ptr = _pycapsule_get_ptr(obj.__gpointer__, None)
+            if isinstance(value, bool):
+                _g_object_set(ctypes.c_void_p(ptr), prop.encode("utf-8"), ctypes.c_int(1 if value else 0), ctypes.c_void_p(None))
+                return
+            if isinstance(value, int):
+                _g_object_set(ctypes.c_void_p(ptr), prop.encode("utf-8"), ctypes.c_int(value), ctypes.c_void_p(None))
+                return
+            if isinstance(value, float):
+                _g_object_set(ctypes.c_void_p(ptr), prop.encode("utf-8"), ctypes.c_double(value), ctypes.c_void_p(None))
+                return
+            if hasattr(value, "__gpointer__"):
+                vptr = _pycapsule_get_ptr(value.__gpointer__, None)
+                _g_object_set(ctypes.c_void_p(ptr), prop.encode("utf-8"), ctypes.c_void_p(vptr), ctypes.c_void_p(None))
+                return
+        except Exception:
+            pass
+    obj.set_property(prop, value)
+
+
+def _gst_set_state(elem: Gst.Element, state: Gst.State) -> Gst.StateChangeReturn:
+    """Call gst_element_set_state with the Python GIL released."""
+    if _gst_element_set_state_fn is not None and _pycapsule_get_ptr is not None and hasattr(elem, "__gpointer__"):
+        try:
+            ptr = _pycapsule_get_ptr(elem.__gpointer__, None)
+            rc = _gst_element_set_state_fn(ctypes.c_void_p(ptr), int(state))
+            return Gst.StateChangeReturn(rc)
+        except Exception:
+            pass
+    return elem.set_state(state)
+
+
+def _fit_font_size(
+    ctx: cairo.Context,
+    text: str,
+    initial_size: float,
+    max_width: float,
+    min_size: float = 8.0,
+) -> cairo.TextExtents:
+    """Shrink Cairo font size smoothly until text fits inside max_width."""
+    fs = float(initial_size)
+    ctx.set_font_size(fs)
+    ext = ctx.text_extents(text)
+    if max_width > 0 and ext.width > max_width:
+        fs = max(min_size, fs * (max_width / ext.width))
+        ctx.set_font_size(fs)
+        ext = ctx.text_extents(text)
+        while ext.width > max_width and fs > min_size:
+            fs = max(min_size, fs - 0.5)
+            ctx.set_font_size(fs)
+            ext = ctx.text_extents(text)
+    return ext
+
+
+def _probe_vaapi_encoder(elem_name: str, bitrate_kbps: int = 4000) -> bool:
+    """Verify VA-API H.264 encoder element exists and transitions cleanly to PLAYING with NV12."""
+    if Gst.ElementFactory.find(elem_name) is None:
+        return False
+    pipe = None
+    try:
+        pipe = Gst.Pipeline.new(f"probe-{elem_name}")
+        src = Gst.ElementFactory.make("videotestsrc", "p_src")
+        src.set_property("num-buffers", 1)
+        in_caps = Gst.ElementFactory.make("capsfilter", "p_icaps")
+        in_caps.set_property(
+            "caps",
+            Gst.Caps.from_string("video/x-raw,format=I420,width=320,height=240,framerate=30/1"),
+        )
+        conv = Gst.ElementFactory.make("videoconvert", "p_conv")
+        nv12_caps = Gst.ElementFactory.make("capsfilter", "p_nv12")
+        nv12_caps.set_property("caps", Gst.Caps.from_string("video/x-raw,format=NV12"))
+        enc = Gst.ElementFactory.make(elem_name, "p_enc")
+        sink = Gst.ElementFactory.make("fakesink", "p_sink")
+        sink.set_property("sync", False)
+        elems = (src, in_caps, conv, nv12_caps, enc, sink)
+        if any(e is None for e in elems):
+            return False
+        if enc.find_property("bitrate") is not None:
+            enc.set_property("bitrate", int(bitrate_kbps))
+        for e in elems:
+            pipe.add(e)
+        if not (
+            src.link(in_caps)
+            and in_caps.link(conv)
+            and conv.link(nv12_caps)
+            and nv12_caps.link(enc)
+            and enc.link(sink)
+        ):
+            return False
+        ret = pipe.set_state(Gst.State.PLAYING)
+        if ret == Gst.StateChangeReturn.FAILURE:
+            return False
+        sret, _state, _pending = pipe.get_state(2 * Gst.SECOND)
+        if sret == Gst.StateChangeReturn.FAILURE:
+            return False
+        bus = pipe.get_bus()
+        if bus is not None and bus.pop_filtered(Gst.MessageType.ERROR) is not None:
+            return False
+        return True
+    except Exception:
+        return False
+    finally:
+        if pipe is not None:
+            try:
+                pipe.set_state(Gst.State.NULL)
+            except Exception:
+                pass
+
+
+def detect_video_encoder(preference: str = "auto") -> Dict[str, Any]:
+    """Probe VA-API H.264 encoders (vah264enc / vaapih264enc) with safe x264enc fallback."""
+    pref = str(preference or "auto").strip().lower()
+    if pref not in VALID_ENCODER_PREFS:
+        pref = "auto"
+
+    probed: Dict[str, bool] = {}
+    if pref in ("auto", "vaapi"):
+        for cand in ("vah264enc", "vaapih264enc"):
+            ok = _probe_vaapi_encoder(cand)
+            probed[cand] = ok
+            if ok:
+                return {
+                    "encoder_backend": cand,
+                    "encoder_hw": True,
+                    "preference": pref,
+                    "probed": probed,
+                }
+    return {
+        "encoder_backend": "x264enc",
+        "encoder_hw": False,
+        "preference": pref,
+        "probed": probed,
+    }
 
 
 def _cairo_surface_to_pixbuf(surf: cairo.ImageSurface) -> GdkPixbuf.Pixbuf:
@@ -130,7 +293,21 @@ class BroadcastMediaEngine:
         self.recordings_dir = recordings_dir or (Path.home() / "Videos" / "BetterConnect")
         self.on_state_change = on_state_change
 
+        # Lock hierarchy:
+        #   _pipe_op_lock: outer control-plane lock serializing pipeline graph changes
+        #   _lock:         lightweight Python control state (never wraps GStreamer state/pad ops or .join())
+        #   _ovl_lock:     Cairo + gdkpixbufoverlay property updates (never held by streaming callbacks)
+        #   _rec_lock, _hist_lock, _transport_lock, _flv_hdr_lock, _portal_lock: strict leaf locks
+        self._pipe_op_lock = threading.Lock()
         self._lock = threading.RLock()
+        self._ovl_lock = threading.Lock()
+        self._rec_lock = threading.Lock()
+        self._hist_lock = threading.Lock()
+        self._transport_lock = threading.Lock()
+        self._flv_hdr_lock = threading.Lock()
+        self._portal_lock = threading.Lock()
+        self._cfg_lock = threading.Lock()
+
         self.live: bool = False
         self.shield: bool = False
         self.mic_on: bool = True
@@ -140,6 +317,8 @@ class BroadcastMediaEngine:
         self.cam_on: bool = False
         self.pip_corner: str = "br"  # "tl" | "tr" | "bl" | "br"
         self.pip_size_key: str = "md"  # "sm" | "md" | "lg"
+        self.scene: str = "standby"  # "standby" | "screen_pip" | "fullscreen" | "shield"
+        self._hide_screen_layer: bool = False
         self._pre_shield_audio: Optional[Tuple[bool, bool]] = None
         self.transport_mode: str = "idle"  # "idle" | "rtmps" | "hls" | "dual"
         self.overlay_text: str = self.cfg.overlay_text
@@ -154,6 +333,8 @@ class BroadcastMediaEngine:
         self._last_fps_ts: float = time.monotonic()
         self._last_fps_frames: int = 0
         self._live_start_ts: float = 0.0
+        self.encoder_backend: str = "x264enc"
+        self.encoder_hw: bool = False
 
         # Local broadcast archive recording (zero extra encode CPU, taps MPEG-TS stream)
         self.recording: bool = False
@@ -161,6 +342,14 @@ class BroadcastMediaEngine:
         self.recording_path: str = ""
         self.recording_bytes: int = 0
         self._rec_start_ts: float = 0.0
+
+        # Cached FLV header + codec sequence tags for late-start RTMPS replay
+        self._flv_headers: List[bytes] = []
+        self._flv_seq_count: int = 0
+
+        # Async Wayland portal picker guard
+        self._portal_pick_inflight: bool = False
+        self._last_portal_error: str = ""
 
         # 60-second telemetry history ring buffer (1 Hz samples)
         self._hist_fps: Deque[int] = collections.deque([0] * 60, maxlen=60)
@@ -185,6 +374,7 @@ class BroadcastMediaEngine:
         self._cam_ovl: Optional[Gst.Element] = None
         self._hud_ovl: Optional[Gst.Element] = None
         self._shield_ovl: Optional[Gst.Element] = None
+        self._v_enc: Optional[Gst.Element] = None
         self._x264_enc: Optional[Gst.Element] = None
         self._cam_pipe: Optional[Gst.Pipeline] = None
         self._screen_bin: Optional[Gst.Element] = None
@@ -312,22 +502,43 @@ class BroadcastMediaEngine:
             prev_elements.append(prev_sink)
         self.preview_sink = prev_sink
 
-        # Encode-Once Video Master Branch (direct I420 -> x264 CBR, zero conversion)
+        # Encode-Once Video Master Branch (probed VA-API NV12 or x264 CBR)
         enc_q = Gst.ElementFactory.make("queue", "enc_v_q")
         enc_q.set_property("max-size-buffers", 4)
         enc_q.set_property("leaky", 2)
 
-        x264 = Gst.ElementFactory.make("x264enc", "v_enc")
-        x264.set_property("bitrate", int(self.cfg.bitrate_kbps))
-        x264.set_property("pass", 0)
-        x264.set_property("speed-preset", "superfast")
-        x264.set_property("tune", "zerolatency")
-        x264.set_property("threads", 4)
-        x264.set_property("key-int-max", int(fps * 2))
-        x264.set_property("vbv-buf-capacity", 2000)
-        x264.set_property("aud", True)
-        x264.set_property("option-string", "scenecut=0:repeat-headers=1")
-        self._x264_enc = x264
+        enc_info = detect_video_encoder(getattr(self.cfg, "encoder_preference", "auto"))
+        self.encoder_backend = str(enc_info["encoder_backend"])
+        self.encoder_hw = bool(enc_info["encoder_hw"])
+
+        v_conv: Optional[Gst.Element] = None
+        nv12_caps: Optional[Gst.Element] = None
+        if self.encoder_backend in ("vah264enc", "vaapih264enc"):
+            v_conv = Gst.ElementFactory.make("videoconvert", "v_enc_conv")
+            nv12_caps = Gst.ElementFactory.make("capsfilter", "v_nv12_caps")
+            nv12_caps.set_property("caps", Gst.Caps.from_string("video/x-raw,format=NV12"))
+            v_enc = Gst.ElementFactory.make(self.encoder_backend, "v_enc")
+            if v_enc.find_property("bitrate") is not None:
+                v_enc.set_property("bitrate", int(self.cfg.bitrate_kbps))
+            if v_enc.find_property("key-int-max") is not None:
+                v_enc.set_property("key-int-max", int(fps * 2))
+            elif v_enc.find_property("keyframe-period") is not None:
+                v_enc.set_property("keyframe-period", int(fps * 2))
+            enc_chain = [v_conv, nv12_caps, v_enc]
+        else:
+            v_enc = Gst.ElementFactory.make("x264enc", "v_enc")
+            v_enc.set_property("bitrate", int(self.cfg.bitrate_kbps))
+            v_enc.set_property("pass", 0)
+            v_enc.set_property("speed-preset", "superfast")
+            v_enc.set_property("tune", "zerolatency")
+            v_enc.set_property("threads", 4)
+            v_enc.set_property("key-int-max", int(fps * 2))
+            v_enc.set_property("vbv-buf-capacity", 2000)
+            v_enc.set_property("aud", True)
+            v_enc.set_property("option-string", "scenecut=0:repeat-headers=1")
+            enc_chain = [v_enc]
+        self._v_enc = v_enc
+        self._x264_enc = v_enc
 
         h264_caps = Gst.ElementFactory.make("capsfilter", "h264_caps")
         h264_caps.set_property("caps", Gst.Caps.from_string("video/x-h264,profile=main"))
@@ -395,7 +606,7 @@ class BroadcastMediaEngine:
         core_elements = [
             bg_src, bg_caps, comp, comp_caps, standby_ovl, cam_ovl, hud_ovl, shield_ovl, pre_tee,
             *prev_elements,
-            enc_q, x264, h264_caps, h264_parse, v_tee,
+            enc_q, *enc_chain, h264_caps, h264_parse, v_tee,
             amix, sil_src, sil_caps, a_caps, a_level, a_conv, a_enc, a_parse, a_tee,
             ts_vq, ts_vparse, ts_vcaps, ts_aq, ts_aparse, ts_mux, ts_sink,
             flv_vq, flv_vparse, flv_vcaps, flv_aq, flv_aparse, flv_mux, flv_sink,
@@ -422,8 +633,11 @@ class BroadcastMediaEngine:
             assert a.link(b)
 
         assert pre_tee.link(enc_q)
-        assert enc_q.link(x264)
-        assert x264.link(h264_caps)
+        prev_el = enc_q
+        for el in enc_chain:
+            assert prev_el.link(el)
+            prev_el = el
+        assert prev_el.link(h264_caps)
         assert h264_caps.link(h264_parse)
         assert h264_parse.link(v_tee)
 
@@ -478,6 +692,12 @@ class BroadcastMediaEngine:
     def _render_standby_pixbuf(self) -> None:
         if self._standby_ovl is None:
             return
+        with self._lock:
+            screen_attached = self.screen_attached
+            shield = self.shield
+            hide_screen = self._hide_screen_layer
+        screen_visible = screen_attached and (not shield) and (not hide_screen)
+
         cw, ch = self._standby_size
         surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, cw, ch)
         ctx = cairo.Context(surf)
@@ -507,27 +727,40 @@ class BroadcastMediaEngine:
         ctx.fill()
 
         ctx.select_font_face("sans-serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        ctx.set_font_size(max(20, int(cw * 0.044)))
         ctx.set_source_rgb(1.0, 1.0, 1.0)
         title = "BetterConnect  |  Ready to Capture"
-        ext = ctx.text_extents(title)
+        ext = _fit_font_size(ctx, title, max(20, int(cw * 0.044)), max_width=max(80, cw - 24))
         ctx.move_to((cw - ext.width) / 2.0, ch * 0.52)
         ctx.show_text(title)
 
         ctx.select_font_face("monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-        ctx.set_font_size(max(11, int(cw * 0.020)))
         ctx.set_source_rgb(0.557, 0.588, 0.643)  # #8E96A4
         sub = "Click Pick Window or run A>WINDOW to attach a Wayland source"
-        ext2 = ctx.text_extents(sub)
+        ext2 = _fit_font_size(ctx, sub, max(11, int(cw * 0.020)), max_width=max(80, cw - 24))
         ctx.move_to((cw - ext2.width) / 2.0, ch * 0.74)
         ctx.show_text(sub)
 
-        self._standby_ovl.set_property("pixbuf", _cairo_surface_to_pixbuf(surf))
-        self._standby_ovl.set_property("alpha", 0.0 if (self.screen_attached or self.shield) else 1.0)
+        pb = _cairo_surface_to_pixbuf(surf)
+        with self._ovl_lock:
+            _gst_set_property(self._standby_ovl, "pixbuf", pb)
+            _gst_set_property(self._standby_ovl, "alpha", 0.0 if (screen_visible or shield) else 1.0)
 
     def _render_hud_pixbuf(self) -> None:
         if self._hud_ovl is None:
             return
+        with self._transport_lock:
+            live = self.live
+            transport_mode = self.transport_mode
+        with self._rec_lock:
+            recording = self.recording
+        with self._lock:
+            overlay_text = self.overlay_text
+            mic_on = self.mic_on
+            desk_on = self.desk_on
+            cam_on = self.cam_on
+            show_overlay = self.show_overlay
+            shield = self.shield
+
         w, bar_h = self.cfg.width, 42
         surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, bar_h)
         ctx = cairo.Context(surf)
@@ -549,13 +782,13 @@ class BroadcastMediaEngine:
 
         ctx.select_font_face("monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
         ctx.set_font_size(14 if w >= 1280 else 12)
-        if self.live:
+        if live:
             ctx.set_source_rgb(0.925, 0.282, 0.600)
             ctx.arc(22, 22, 5.5, 0, 2 * math.pi)
             ctx.fill()
             ctx.set_source_rgb(1.0, 1.0, 1.0)
             ctx.move_to(36, 27)
-            ctx.show_text(f"ON AIR  {self.transport_mode.upper()}")
+            ctx.show_text(f"ON AIR  {transport_mode.upper()}")
         else:
             ctx.set_source_rgb(0.376, 0.647, 0.980)
             ctx.arc(22, 22, 5.5, 0, 2 * math.pi)
@@ -566,21 +799,25 @@ class BroadcastMediaEngine:
 
         ctx.set_source_rgb(0.95, 0.96, 0.99)
         ctx.move_to(min(215, int(w * 0.2)), 27)
-        ctx.show_text(self.overlay_text[:80])
+        ctx.show_text(overlay_text[:80])
 
-        rec_tag = "  REC" if self.recording else ""
-        badges = f"MIC:{'ON' if self.mic_on else '--'}  DESK:{'ON' if self.desk_on else '--'}  CAM:{'ON' if self.cam_on else '--'}{rec_tag}"
+        rec_tag = "  REC" if recording else ""
+        badges = f"MIC:{'ON' if mic_on else '--'}  DESK:{'ON' if desk_on else '--'}  CAM:{'ON' if cam_on else '--'}{rec_tag}"
         bext = ctx.text_extents(badges)
         ctx.set_source_rgb(0.557, 0.588, 0.643)
         ctx.move_to(w - bext.width - 20, 27)
         ctx.show_text(badges)
 
-        self._hud_ovl.set_property("pixbuf", _cairo_surface_to_pixbuf(surf))
-        self._hud_ovl.set_property("alpha", 1.0 if (self.show_overlay and not self.shield) else 0.0)
+        pb = _cairo_surface_to_pixbuf(surf)
+        with self._ovl_lock:
+            _gst_set_property(self._hud_ovl, "pixbuf", pb)
+            _gst_set_property(self._hud_ovl, "alpha", 1.0 if (show_overlay and not shield) else 0.0)
 
     def _render_shield_pixbuf(self) -> None:
         if self._shield_ovl is None:
             return
+        with self._lock:
+            shield = self.shield
         cw, ch = self._shield_card_size
         surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, cw, ch)
         ctx = cairo.Context(surf)
@@ -602,72 +839,90 @@ class BroadcastMediaEngine:
         ctx.fill()
 
         ctx.select_font_face("sans-serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        ctx.set_font_size(max(20, int(cw * 0.043)))
         ctx.set_source_rgb(1.0, 1.0, 1.0)
         title = "PRIVACY SHIELD ENGAGED"
-        ext = ctx.text_extents(title)
+        ext = _fit_font_size(ctx, title, max(20, int(cw * 0.043)), max_width=max(80, cw - 24))
         ctx.move_to((cw - ext.width) / 2.0, ch * 0.45)
         ctx.show_text(title)
 
         ctx.select_font_face("monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-        ctx.set_font_size(max(11, int(cw * 0.020)))
         ctx.set_source_rgb(0.557, 0.588, 0.643)
         sub = "BetterConnect  |  Nuclide Research |||  VIDEO, CAMERA LED & AUDIO PROTECTED"
-        ext2 = ctx.text_extents(sub)
+        ext2 = _fit_font_size(ctx, sub, max(11, int(cw * 0.020)), max_width=max(80, cw - 24))
         ctx.move_to((cw - ext2.width) / 2.0, ch * 0.67)
         ctx.show_text(sub)
 
         if self.guard.tripped and self.guard.last_trip_reason:
-            ctx.set_font_size(max(10, int(cw * 0.018)))
             ctx.set_source_rgb(0.957, 0.447, 0.714)
             reason = f"MONO FIREWALL AUTO-LATCH: {self.guard.last_trip_reason}"
-            ext3 = ctx.text_extents(reason)
+            ext3 = _fit_font_size(ctx, reason, max(10, int(cw * 0.018)), max_width=max(80, cw - 24))
             ctx.move_to((cw - ext3.width) / 2.0, ch * 0.85)
             ctx.show_text(reason)
 
-        self._shield_ovl.set_property("pixbuf", _cairo_surface_to_pixbuf(surf))
-        self._shield_ovl.set_property("alpha", 1.0 if self.shield else 0.0)
+        pb = _cairo_surface_to_pixbuf(surf)
+        with self._ovl_lock:
+            _gst_set_property(self._shield_ovl, "pixbuf", pb)
+            _gst_set_property(self._shield_ovl, "alpha", 1.0 if shield else 0.0)
 
     def _sync_layer_alphas(self) -> None:
-        if self._screen_pad is not None:
-            self._screen_pad.set_property("alpha", 0.0 if self.shield else 1.0)
-        if self._standby_ovl is not None:
-            self._standby_ovl.set_property("alpha", 0.0 if (self.screen_attached or self.shield) else 1.0)
-        want_cam = bool(self.cam_on and not self.shield and self.enable_camera)
+        with self._lock:
+            shield = self.shield
+            screen_attached = self.screen_attached
+            hide_screen = self._hide_screen_layer
+            cam_on = self.cam_on
+            show_overlay = self.show_overlay
+        screen_visible = screen_attached and (not shield) and (not hide_screen)
+        want_cam = bool(cam_on and (not shield) and self.enable_camera)
+
+        with self._ovl_lock:
+            if self._screen_pad is not None:
+                _gst_set_property(self._screen_pad, "alpha", 1.0 if screen_visible else 0.0)
+            if self._standby_ovl is not None:
+                _gst_set_property(self._standby_ovl, "alpha", 0.0 if (screen_visible or shield) else 1.0)
+            if self._cam_ovl is not None:
+                _gst_set_property(self._cam_ovl, "alpha", 1.0 if want_cam else 0.0)
+            if self._hud_ovl is not None:
+                _gst_set_property(self._hud_ovl, "alpha", 1.0 if (show_overlay and not shield) else 0.0)
+            if self._shield_ovl is not None:
+                _gst_set_property(self._shield_ovl, "alpha", 1.0 if shield else 0.0)
+
         if want_cam:
             self._start_camera_pip()
         else:
             self._stop_camera_pip()
-        if self._cam_ovl is not None:
-            self._cam_ovl.set_property("alpha", 1.0 if want_cam else 0.0)
-        if self._hud_ovl is not None:
-            self._hud_ovl.set_property("alpha", 1.0 if (self.show_overlay and not self.shield) else 0.0)
-        if self._shield_ovl is not None:
-            self._shield_ovl.set_property("alpha", 1.0 if self.shield else 0.0)
 
     def _on_video_frame_probe(self, _pad, _info) -> Gst.PadProbeReturn:
-        self._frame_count += 1
         now = time.monotonic()
-        dt = now - self._last_fps_ts
-        if dt >= 1.0:
-            self._fps_measured = int(round((self._frame_count - self._last_fps_frames) / dt))
-            self._last_fps_frames = self._frame_count
-            self._last_fps_ts = now
-            self._record_telemetry_point(now)
-        return Gst.PadProbeReturn.OK
+        fps_measured = None
+        need_hist = False
+        audio_peak = 0
+        with self._hist_lock:
+            self._frame_count += 1
+            dt = now - self._last_fps_ts
+            if dt >= 1.0:
+                self._fps_measured = int(round((self._frame_count - self._last_fps_frames) / dt))
+                self._last_fps_frames = self._frame_count
+                self._last_fps_ts = now
+                fps_measured = self._fps_measured
+                if now - self._last_hist_ts >= 0.9:
+                    self._last_hist_ts = now
+                    need_hist = True
+                    audio_peak = self.audio_peak_pct
 
-    def _record_telemetry_point(self, now: float) -> None:
-        if now - self._last_hist_ts < 0.9:
-            return
-        self._last_hist_ts = now
-        kbps = 0
-        if self.hls_transport is not None:
-            kbps = int(self.hls_transport.telemetry().get("kbps", 0))
-        elif self.rtmps_transport is not None:
-            kbps = int(self.rtmps_transport.telemetry().get("kbps", 0))
-        self._hist_fps.append(self._fps_measured)
-        self._hist_kbps.append(kbps)
-        self._hist_audio.append(self.audio_peak_pct)
+        if need_hist and fps_measured is not None:
+            with self._transport_lock:
+                hls = self.hls_transport
+                rtmps = self.rtmps_transport
+            kbps = 0
+            if hls is not None:
+                kbps = int(hls.telemetry().get("kbps", 0))
+            elif rtmps is not None:
+                kbps = int(rtmps.telemetry().get("kbps", 0))
+            with self._hist_lock:
+                self._hist_fps.append(fps_measured)
+                self._hist_kbps.append(kbps)
+                self._hist_audio.append(audio_peak)
+        return Gst.PadProbeReturn.OK
 
     def _on_jpeg_sample(self, sink: Gst.Element) -> Gst.FlowReturn:
         sample = sink.emit("pull-sample")
@@ -726,35 +981,82 @@ class BroadcastMediaEngine:
             return
         if not os.path.exists(self.cfg.camera_device):
             return
+        cpipe = None
         try:
-            cam_w, cam_h, cam_x, cam_y = self._compute_cam_geometry()
-            self._cam_size = (cam_w, cam_h)
+            with self._lock:
+                cam_w, cam_h, cam_x, cam_y = self._compute_cam_geometry()
+                self._cam_size = (cam_w, cam_h)
             if self._cam_ovl is not None:
-                self._cam_ovl.set_property("offset-x", cam_x)
-                self._cam_ovl.set_property("offset-y", cam_y)
-            desc = (
-                f"v4l2src device={self.cfg.camera_device} ! "
-                f"video/x-raw,width=640,height=360 ! "
-                f"queue leaky=downstream max-size-buffers=1 ! "
-                f"videoconvert n-threads=2 ! videoscale n-threads=2 ! "
-                f"video/x-raw,format=RGBA,width={cam_w},height={cam_h} ! "
-                f"appsink name=cam_sink emit-signals=true sync=false drop=true max-buffers=1"
+                with self._ovl_lock:
+                    _gst_set_property(self._cam_ovl, "offset-x", cam_x)
+                    _gst_set_property(self._cam_ovl, "offset-y", cam_y)
+
+            cpipe = Gst.Pipeline.new("betterconnect-camera-pip")
+            src = Gst.ElementFactory.make("v4l2src", "cam_src")
+            src_caps = Gst.ElementFactory.make("capsfilter", "cam_src_caps")
+            q = Gst.ElementFactory.make("queue", "cam_q")
+            conv = Gst.ElementFactory.make("videoconvert", "cam_conv")
+            scale = Gst.ElementFactory.make("videoscale", "cam_scale")
+            out_caps = Gst.ElementFactory.make("capsfilter", "cam_out_caps")
+            sink = Gst.ElementFactory.make("appsink", "cam_sink")
+
+            elems = (src, src_caps, q, conv, scale, out_caps, sink)
+            if any(el is None for el in elems):
+                self._cam_pipe = None
+                return
+
+            src.set_property("device", str(self.cfg.camera_device))
+            src_caps.set_property("caps", Gst.Caps.from_string("video/x-raw,width=640,height=360"))
+            q.set_property("leaky", 2)
+            q.set_property("max-size-buffers", 1)
+            conv.set_property("n-threads", 2)
+            scale.set_property("n-threads", 2)
+            out_caps.set_property(
+                "caps",
+                Gst.Caps.from_string(f"video/x-raw,format=RGBA,width={cam_w},height={cam_h}"),
             )
-            cpipe = Gst.parse_launch(desc)
-            sink = cpipe.get_by_name("cam_sink")
+            sink.set_property("emit-signals", True)
+            sink.set_property("sync", False)
+            sink.set_property("drop", True)
+            sink.set_property("max-buffers", 1)
+
+            for el in elems:
+                cpipe.add(el)
+            if not (
+                src.link(src_caps)
+                and src_caps.link(q)
+                and q.link(conv)
+                and conv.link(scale)
+                and scale.link(out_caps)
+                and out_caps.link(sink)
+            ):
+                cpipe.set_state(Gst.State.NULL)
+                self._cam_pipe = None
+                return
+
             sink.connect("new-sample", self._on_cam_sample)
-            cpipe.set_state(Gst.State.PLAYING)
+            ret = _gst_set_state(cpipe, Gst.State.PLAYING)
+            if ret == Gst.StateChangeReturn.FAILURE:
+                _gst_set_state(cpipe, Gst.State.NULL)
+                self._cam_pipe = None
+                return
             self._cam_pipe = cpipe
         except Exception:
+            if cpipe is not None:
+                try:
+                    _gst_set_state(cpipe, Gst.State.NULL)
+                except Exception:
+                    pass
             self._cam_pipe = None
 
     def _stop_camera_pip(self) -> None:
-        if self._cam_pipe is not None:
+        cpipe = self._cam_pipe
+        self._cam_pipe = None
+        if cpipe is not None:
             try:
-                self._cam_pipe.set_state(Gst.State.NULL)
+                _gst_set_state(cpipe, Gst.State.NULL)
             except Exception:
                 pass
-            self._cam_pipe = None
 
     def _on_cam_sample(self, sink: Gst.Element) -> Gst.FlowReturn:
         sample = sink.emit("pull-sample")
@@ -765,7 +1067,10 @@ class BroadcastMediaEngine:
         if ok:
             try:
                 cam_w, cam_h = self._cam_size
-                framed = _add_optical_border_rgba(bytes(mapinfo.data), cam_w, cam_h)
+                raw = bytes(mapinfo.data)
+                if len(raw) != cam_w * cam_h * 4:
+                    return Gst.FlowReturn.OK
+                framed = _add_optical_border_rgba(raw, cam_w, cam_h)
                 pb = GdkPixbuf.Pixbuf.new_from_bytes(
                     GLib.Bytes.new(framed),
                     GdkPixbuf.Colorspace.RGB,
@@ -775,7 +1080,7 @@ class BroadcastMediaEngine:
                     cam_h,
                     cam_w * 4,
                 )
-                self._cam_ovl.set_property("pixbuf", pb)
+                _gst_set_property(self._cam_ovl, "pixbuf", pb)
             finally:
                 buf.unmap(mapinfo)
         return Gst.FlowReturn.OK
@@ -784,24 +1089,28 @@ class BroadcastMediaEngine:
         sample = sink.emit("pull-sample")
         if sample is None:
             return Gst.FlowReturn.OK
-        transport = self.hls_transport
-        rec_f = self._rec_file
-        if transport is None and rec_f is None:
+        with self._transport_lock:
+            transport = self.hls_transport
+        with self._rec_lock:
+            has_rec = self._rec_file is not None
+        if transport is None and not has_rec:
             return Gst.FlowReturn.OK
         buf = sample.get_buffer()
         ok, mapinfo = buf.map(Gst.MapFlags.READ)
         if ok:
             try:
                 payload = bytes(mapinfo.data)
-                is_delta = bool(buf.get_flags() & Gst.BufferFlags.DELTA_UNIT)
+                is_delta = bool(buf.has_flags(Gst.BufferFlags.DELTA_UNIT))
             finally:
                 buf.unmap(mapinfo)
-            if rec_f is not None:
-                try:
-                    rec_f.write(payload)
-                    self.recording_bytes += len(payload)
-                except Exception:
-                    pass
+            with self._rec_lock:
+                rec_f = self._rec_file
+                if rec_f is not None:
+                    try:
+                        rec_f.write(payload)
+                        self.recording_bytes += len(payload)
+                    except Exception:
+                        pass
             if transport is not None:
                 transport.push_ts_chunk(payload, is_keyframe=(not is_delta))
         return Gst.FlowReturn.OK
@@ -810,17 +1119,37 @@ class BroadcastMediaEngine:
         sample = sink.emit("pull-sample")
         if sample is None:
             return Gst.FlowReturn.OK
-        transport = self.rtmps_transport
-        if transport is None:
-            return Gst.FlowReturn.OK
         buf = sample.get_buffer()
         ok, mapinfo = buf.map(Gst.MapFlags.READ)
-        if ok:
+        if not ok:
+            return Gst.FlowReturn.OK
+        try:
+            payload = bytes(mapinfo.data)
+            is_delta = bool(buf.has_flags(Gst.BufferFlags.DELTA_UNIT))
+            is_header = bool(buf.has_flags(Gst.BufferFlags.HEADER))
+        finally:
+            buf.unmap(mapinfo)
+
+        # Always cache FLV file header + onMetaData + AVC/AAC sequence tags under _flv_hdr_lock
+        # even when rtmps_transport is not yet attached (fixes late-start RTMPS handshake).
+        with self._flv_hdr_lock:
+            seq_idx = self._flv_seq_count
+            self._flv_seq_count += 1
+            if is_header or (seq_idx == 0 and payload.startswith(b"FLV")):
+                is_header = True
+                if len(self._flv_headers) < 8:
+                    self._flv_headers.append(payload)
+
+        with self._transport_lock:
+            transport = self.rtmps_transport
+        if transport is not None:
             try:
-                is_delta = bool(buf.get_flags() & Gst.BufferFlags.DELTA_UNIT)
-                transport.push_flv_chunk(bytes(mapinfo.data), is_delta=is_delta)
-            finally:
-                buf.unmap(mapinfo)
+                transport.push_flv_chunk(payload, is_delta=is_delta, is_header=is_header)
+            except TypeError as exc:
+                if "is_header" in str(exc):
+                    transport.push_flv_chunk(payload, is_delta=is_delta)
+                else:
+                    raise
         return Gst.FlowReturn.OK
 
     def _on_bus_element(self, _bus, msg: Gst.Message) -> None:
@@ -829,12 +1158,16 @@ class BroadcastMediaEngine:
             peaks = st.get_value("peak")
             if peaks:
                 db = max(float(p) for p in peaks)
-                self.audio_peak_db = max(-60.0, min(0.0, db))
-                self.audio_peak_pct = int(max(0, min(100, round((self.audio_peak_db + 60.0) * (100.0 / 60.0)))))
+                clamped_db = max(-60.0, min(0.0, db))
+                pct = int(max(0, min(100, round((clamped_db + 60.0) * (100.0 / 60.0)))))
+                with self._hist_lock:
+                    self.audio_peak_db = clamped_db
+                    self.audio_peak_pct = pct
 
     def _on_bus_error(self, _bus, msg: Gst.Message) -> None:
         _err, _dbg = msg.parse_error()
-        self.dropped_frames = min(255, self.dropped_frames + 1)
+        with self._hist_lock:
+            self.dropped_frames = min(255, self.dropped_frames + 1)
 
     def _on_privacy_guard_trip(self, reason: str) -> None:
         if self.cfg.auto_guard_shield:
@@ -842,45 +1175,57 @@ class BroadcastMediaEngine:
 
     def start(self) -> None:
         assert self.pipeline is not None
-        self.pipeline.set_state(Gst.State.PLAYING)
+        _gst_set_state(self.pipeline, Gst.State.PLAYING)
         self.guard.start_watchdog()
         self._start_ipc_server()
 
     def stop(self) -> None:
-        self.stop_live()
-        self.stop_recording()
-        self._stop_camera_pip()
         self._stop_ipc_server()
         self.guard.stop_watchdog()
+        self.stop_live()
+        self.stop_recording()
+        with self._pipe_op_lock:
+            self._stop_camera_pip()
+            self._detach_screen_source()
         self.guard.restore_dnd()
-        self._detach_screen_source()
         self.portal.close()
         if self.pipeline is not None:
-            self.pipeline.set_state(Gst.State.NULL)
+            _gst_set_state(self.pipeline, Gst.State.NULL)
 
     def _detach_screen_source(self) -> None:
-        if self._screen_bin is not None and self.pipeline is not None:
-            try:
-                self._screen_bin.set_state(Gst.State.NULL)
-                if self._screen_pad is not None and self._compositor is not None:
-                    src_pad = self._screen_bin.get_static_pad("src")
-                    if src_pad and src_pad.is_linked():
-                        src_pad.unlink(self._screen_pad)
-                    self._compositor.release_request_pad(self._screen_pad)
-                self.pipeline.remove(self._screen_bin)
-            except Exception:
-                pass
+        sbin = self._screen_bin
+        spad = self._screen_pad
         self._screen_bin = None
         self._screen_pad = None
-        self.screen_attached = False
+        if sbin is not None and self.pipeline is not None:
+            try:
+                _gst_set_state(sbin, Gst.State.NULL)
+                if spad is not None and self._compositor is not None:
+                    src_pad = sbin.get_static_pad("src")
+                    if src_pad and src_pad.is_linked():
+                        src_pad.unlink(spad)
+                    self._compositor.release_request_pad(spad)
+                self.pipeline.remove(sbin)
+            except Exception:
+                pass
+        with self._lock:
+            self.screen_attached = False
 
     def attach_wayland_window(self, use_restore: bool = False) -> str:
-        grant = self.portal.pick_source(allow_monitor=True, allow_window=True, use_restore=use_restore)
+        old_grant = self.portal.current_grant
+        grant = self.portal.pick_source(
+            allow_monitor=True,
+            allow_window=True,
+            use_restore=use_restore,
+            close_previous=False,
+        )
         w, h, fps = self.cfg.width, self.cfg.height, self.cfg.fps
-        with self._lock:
+        with self._pipe_op_lock:
             self._detach_screen_source()
-            assert self.pipeline is not None and self._compositor is not None
+            if old_grant is not None and old_grant is not grant:
+                self.portal.close_grant(old_grant)
 
+            assert self.pipeline is not None and self._compositor is not None
             sbin = Gst.Bin.new("wayland_screen_bin")
             src = Gst.ElementFactory.make("pipewiresrc", "pw_screen")
             src.set_property("fd", grant.pipewire_fd)
@@ -905,130 +1250,216 @@ class BroadcastMediaEngine:
             )
 
             for el in (src, q, conv, scale, rate, caps):
+                assert el is not None, "Failed to construct Wayland screen element"
                 sbin.add(el)
             assert src.link(q) and q.link(conv) and conv.link(scale) and scale.link(rate) and rate.link(caps)
 
             ghost = Gst.GhostPad.new("src", caps.get_static_pad("src"))
             sbin.add_pad(ghost)
 
+            with self._lock:
+                shield = self.shield
+                cam_on = self.cam_on
+
             self.pipeline.add(sbin)
             pad = self._compositor.request_pad_simple("sink_%u")
             pad.set_property("zorder", 1)
-            pad.set_property("alpha", 0.0 if self.shield else 1.0)
+            pad.set_property("alpha", 0.0 if shield else 1.0)
             assert ghost.link(pad) == Gst.PadLinkReturn.OK
             sbin.sync_state_with_parent()
 
-            self._screen_bin = sbin
-            self._screen_pad = pad
-            self.screen_attached = True
             kind_str = "Monitor" if grant.source_type == 1 else "Window"
-            self.screen_label = f"Wayland {kind_str} ({grant.width}x{grant.height})"
+            label = f"Wayland {kind_str} ({grant.width}x{grant.height})"
+            with self._lock:
+                self._screen_bin = sbin
+                self._screen_pad = pad
+                self.screen_attached = True
+                self._hide_screen_layer = False
+                self.screen_label = label
+                if not self.shield:
+                    self.scene = "screen_pip" if cam_on else "fullscreen"
             self._sync_layer_alphas()
             self._render_hud_pixbuf()
             self._notify()
-            return f"WAYLAND PORTAL ATTACHED: {self.screen_label}\r\n"
+            return f"WAYLAND PORTAL ATTACHED: {label}\r\n"
 
-    def set_shield(self, enabled: bool, reason: str = "") -> str:
+    def _set_shield_locked_ops(self, enabled: bool, reason: str = "") -> str:
         with self._lock:
             prev = self.shield
             self.shield = bool(enabled)
             if self.shield and not prev:
                 self._pre_shield_audio = (self.mic_on, self.desk_on)
-                self._apply_audio_mutes(mic_on=False, desk_on=False)
+                self.mic_on = False
+                self.desk_on = False
+                self.scene = "shield"
             elif not self.shield and prev:
                 self.guard.reset_trip()
                 if self._pre_shield_audio is not None:
                     m, d = self._pre_shield_audio
                     self._pre_shield_audio = None
-                    self._apply_audio_mutes(mic_on=m, desk_on=d)
+                    self.mic_on = m
+                    self.desk_on = d
+                if self._hide_screen_layer or not self.screen_attached:
+                    self.scene = "standby"
+                else:
+                    self.scene = "screen_pip" if self.cam_on else "fullscreen"
+            mic_on = self.mic_on
+            desk_on = self.desk_on
+            shield_now = self.shield
+
+        self._apply_audio_mutes_props(mic_on=mic_on, desk_on=desk_on)
+        self._render_shield_pixbuf()
+        self._render_hud_pixbuf()
+        self._sync_layer_alphas()
+        self._notify()
+        if shield_now:
+            suffix = f" ({reason})" if reason else ""
+            return f"PRIVACY SHIELD ENGAGED: 1-FRAME SLATE + CAMERA LED OFF + AUDIO MUTED{suffix}\r\n"
+        return "PRIVACY SHIELD DISENGAGED: LIVE CANVAS + AUDIO RESTORED\r\n"
+
+    def set_shield(self, enabled: bool, reason: str = "") -> str:
+        with self._pipe_op_lock:
+            return self._set_shield_locked_ops(enabled, reason=reason)
+
+    def set_scene(self, scene: str) -> str:
+        norm = str(scene or "").strip().lower()
+        if norm not in VALID_SCENES:
+            raise ValueError(f"Unknown scene {scene!r}; expected one of {VALID_SCENES}")
+        if norm == "shield":
+            return self.set_shield(True)
+
+        with self._pipe_op_lock:
+            with self._lock:
+                if self.shield:
+                    self.shield = False
+                    self.guard.reset_trip()
+                    if self._pre_shield_audio is not None:
+                        m, d = self._pre_shield_audio
+                        self._pre_shield_audio = None
+                        self.mic_on = m
+                        self.desk_on = d
+
+                if norm == "standby":
+                    self.cam_on = False
+                    self._hide_screen_layer = True
+                    self.scene = "standby"
+                elif norm == "screen_pip":
+                    self._hide_screen_layer = False
+                    self.cam_on = True
+                    self.scene = "screen_pip"
+                else:  # "fullscreen"
+                    self._hide_screen_layer = False
+                    self.cam_on = False
+                    self.scene = "fullscreen"
+
+                mic_on = self.mic_on
+                desk_on = self.desk_on
+                screen_attached = self.screen_attached
+
+            self._apply_audio_mutes_props(mic_on=mic_on, desk_on=desk_on)
             self._render_shield_pixbuf()
+            self._render_standby_pixbuf()
             self._render_hud_pixbuf()
             self._sync_layer_alphas()
             self._notify()
-            if self.shield:
-                suffix = f" ({reason})" if reason else ""
-                return f"PRIVACY SHIELD ENGAGED: 1-FRAME SLATE + CAMERA LED OFF + AUDIO MUTED{suffix}\r\n"
-            return "PRIVACY SHIELD DISENGAGED: LIVE CANVAS + AUDIO RESTORED\r\n"
+            portal_state = "ATTACHED" if screen_attached else "NONE"
+            return f"SCENE: {norm.upper()} (PORTAL={portal_state})\r\n"
 
-    def _apply_audio_mutes(self, mic_on: bool, desk_on: bool) -> None:
-        self.mic_on = mic_on
-        self.desk_on = desk_on
+    def _apply_audio_mutes_props(self, mic_on: bool, desk_on: bool) -> None:
         if self._mic_vol is not None:
-            self._mic_vol.set_property("mute", not mic_on)
+            _gst_set_property(self._mic_vol, "mute", not mic_on)
         if self._desk_vol is not None:
-            self._desk_vol.set_property("mute", not desk_on)
+            _gst_set_property(self._desk_vol, "mute", not desk_on)
 
     def set_mic(self, on: bool) -> str:
-        with self._lock:
-            self._apply_audio_mutes(mic_on=on, desk_on=self.desk_on)
+        with self._pipe_op_lock:
+            with self._lock:
+                self.mic_on = bool(on)
+                desk_on = self.desk_on
+            self._apply_audio_mutes_props(mic_on=bool(on), desk_on=desk_on)
             self._render_hud_pixbuf()
             self._notify()
             return f"MIXER: MICROPHONE {'ON' if on else 'MUTED'}\r\n"
 
     def set_desk(self, on: bool) -> str:
-        with self._lock:
-            self._apply_audio_mutes(mic_on=self.mic_on, desk_on=on)
+        with self._pipe_op_lock:
+            with self._lock:
+                self.desk_on = bool(on)
+                mic_on = self.mic_on
+            self._apply_audio_mutes_props(mic_on=mic_on, desk_on=bool(on))
             self._render_hud_pixbuf()
             self._notify()
             return f"MIXER: DESKTOP/ZOE AUDIO {'ON' if on else 'OFF'}\r\n"
 
     def set_mic_gain(self, gain: float) -> str:
+        clamped = max(0.0, min(1.5, float(gain)))
         with self._lock:
-            self.mic_gain = max(0.0, min(1.5, float(gain)))
-            if self._mic_vol is not None:
-                self._mic_vol.set_property("volume", self.mic_gain)
-            self._notify()
-            return f"MIXER: MIC GAIN {int(round(self.mic_gain * 100))}%\r\n"
+            self.mic_gain = clamped
+        if self._mic_vol is not None:
+            _gst_set_property(self._mic_vol, "volume", clamped)
+        self._notify()
+        return f"MIXER: MIC GAIN {int(round(clamped * 100))}%\r\n"
 
     def set_desk_gain(self, gain: float) -> str:
+        clamped = max(0.0, min(1.5, float(gain)))
         with self._lock:
-            self.desk_gain = max(0.0, min(1.5, float(gain)))
-            if self._desk_vol is not None:
-                self._desk_vol.set_property("volume", self.desk_gain)
-            self._notify()
-            return f"MIXER: DESKTOP GAIN {int(round(self.desk_gain * 100))}%\r\n"
+            self.desk_gain = clamped
+        if self._desk_vol is not None:
+            _gst_set_property(self._desk_vol, "volume", clamped)
+        self._notify()
+        return f"MIXER: DESKTOP GAIN {int(round(clamped * 100))}%\r\n"
 
     def set_cam(self, on: bool) -> str:
-        with self._lock:
-            self.cam_on = bool(on)
+        with self._pipe_op_lock:
+            with self._lock:
+                self.cam_on = bool(on)
+                if not self.shield and not self._hide_screen_layer:
+                    self.scene = "screen_pip" if self.cam_on else ("fullscreen" if self.screen_attached else "standby")
+                cam_now = self.cam_on
             self._sync_layer_alphas()
             self._render_hud_pixbuf()
             self._notify()
             if not os.path.exists(self.cfg.camera_device) and on:
                 return "MIXER: CAMERA REQUESTED (NO /dev/video0 ATTACHED)\r\n"
-            return f"MIXER: HP HD CAMERA PIP {'ON' if self.cam_on else 'OFF (LED OFF)'}\r\n"
+            return f"MIXER: HP HD CAMERA PIP {'ON' if cam_now else 'OFF (LED OFF)'}\r\n"
 
     def set_pip_layout(self, corner: Optional[str] = None, size_key: Optional[str] = None) -> str:
-        with self._lock:
-            need_restart = False
-            if corner in ("tl", "tr", "bl", "br"):
-                self.pip_corner = corner
-            if size_key in PIP_SIZES and size_key != self.pip_size_key:
-                self.pip_size_key = size_key
-                need_restart = True
-            cam_w, cam_h, cam_x, cam_y = self._compute_cam_geometry()
-            self._cam_size = (cam_w, cam_h)
+        with self._pipe_op_lock:
+            with self._lock:
+                need_restart = False
+                if corner in ("tl", "tr", "bl", "br"):
+                    self.pip_corner = corner
+                if size_key in PIP_SIZES and size_key != self.pip_size_key:
+                    self.pip_size_key = size_key
+                    need_restart = True
+                cam_w, cam_h, cam_x, cam_y = self._compute_cam_geometry()
+                self._cam_size = (cam_w, cam_h)
+                cur_corner = self.pip_corner
+                cur_size = self.pip_size_key
             if self._cam_ovl is not None:
-                self._cam_ovl.set_property("offset-x", cam_x)
-                self._cam_ovl.set_property("offset-y", cam_y)
+                with self._ovl_lock:
+                    _gst_set_property(self._cam_ovl, "offset-x", cam_x)
+                    _gst_set_property(self._cam_ovl, "offset-y", cam_y)
             if need_restart and self._cam_pipe is not None:
                 self._stop_camera_pip()
                 self._start_camera_pip()
             self._notify()
-            return f"PIP LAYOUT: corner={self.pip_corner.upper()} size={self.pip_size_key.upper()} ({cam_w}x{cam_h})\r\n"
+            return f"PIP LAYOUT: corner={cur_corner.upper()} size={cur_size.upper()} ({cam_w}x{cam_h})\r\n"
 
     def set_bitrate_kbps(self, kbps: int) -> str:
+        clamped = max(1500, min(14000, int(kbps)))
         with self._lock:
-            clamped = max(1500, min(14000, int(kbps)))
             self.cfg.bitrate_kbps = clamped
-            if self._x264_enc is not None:
-                self._x264_enc.set_property("bitrate", clamped)
+        enc = self._v_enc or self._x264_enc
+        if enc is not None and enc.find_property("bitrate") is not None:
+            _gst_set_property(enc, "bitrate", clamped)
+        with self._cfg_lock:
             save_config(self.cfg, self.config_dir)
-            self._notify()
-            return f"ENCODER: CBR BITRATE SET TO {clamped} kbps\r\n"
+        self._notify()
+        return f"ENCODER: CBR BITRATE SET TO {clamped} kbps\r\n"
 
     def start_recording(self) -> str:
-        with self._lock:
+        with self._rec_lock:
             if self.recording:
                 return f"REC ALREADY ACTIVE: {self.recording_path}\r\n"
             self.recordings_dir.mkdir(parents=True, exist_ok=True)
@@ -1039,102 +1470,178 @@ class BroadcastMediaEngine:
             self.recording_path = str(out_path)
             self.recording_bytes = 0
             self._rec_start_ts = time.monotonic()
-            self._render_hud_pixbuf()
-            self._notify()
-            return f"REC STARTED (ZERO EXTRA CPU): {self.recording_path}\r\n"
+            rec_path = self.recording_path
+        self._render_hud_pixbuf()
+        self._notify()
+        return f"REC STARTED (ZERO EXTRA CPU): {rec_path}\r\n"
 
     def stop_recording(self) -> str:
-        with self._lock:
+        with self._rec_lock:
             if not self.recording:
                 return "REC ALREADY IDLE\r\n"
             self.recording = False
             f = self._rec_file
             self._rec_file = None
-            if f is not None:
-                try:
-                    f.flush()
-                    f.close()
-                except Exception:
-                    pass
-            mb = self.recording_bytes / (1024.0 * 1024.0)
+            rec_bytes = self.recording_bytes
             path = self.recording_path
-            self._render_hud_pixbuf()
-            self._notify()
-            return f"REC SAVED ({mb:.2f} MB): {path}\r\n"
+        if f is not None:
+            try:
+                f.flush()
+                f.close()
+            except Exception:
+                pass
+        mb = rec_bytes / (1024.0 * 1024.0)
+        self._render_hud_pixbuf()
+        self._notify()
+        return f"REC SAVED ({mb:.2f} MB): {path}\r\n"
 
     def set_silent_mode(self) -> str:
-        with self._lock:
-            self._apply_audio_mutes(mic_on=False, desk_on=False)
-            self.cam_on = False
+        with self._pipe_op_lock:
+            with self._lock:
+                self.mic_on = False
+                self.desk_on = False
+                self.cam_on = False
+                if not self.shield and not self._hide_screen_layer:
+                    self.scene = "fullscreen" if self.screen_attached else "standby"
+            self._apply_audio_mutes_props(mic_on=False, desk_on=False)
             self._sync_layer_alphas()
             self._render_hud_pixbuf()
             self._notify()
             return "MIXER: SILENT STREAM MODE ACTIVE (MIC=OFF DESK=OFF CAM=OFF)\r\n"
 
     def set_all_inputs(self) -> str:
-        with self._lock:
-            self._apply_audio_mutes(mic_on=True, desk_on=True)
-            self.cam_on = True
+        with self._pipe_op_lock:
+            with self._lock:
+                self.mic_on = True
+                self.desk_on = True
+                self.cam_on = True
+                if not self.shield and not self._hide_screen_layer:
+                    self.scene = "screen_pip"
+            self._apply_audio_mutes_props(mic_on=True, desk_on=True)
             self._sync_layer_alphas()
             self._render_hud_pixbuf()
             self._notify()
             return "MIXER: ALL INPUTS ACTIVE (MIC=ON DESK=ON CAM=ON)\r\n"
 
     def set_overlay_text(self, text: str) -> str:
-        with self._lock:
+        with self._pipe_op_lock:
             cleaned = text.strip().replace("\u2014", "-")
+            if not cleaned:
+                with self._lock:
+                    cur = self.overlay_text
+                return f"OVERLAY: {cur}\r\n"
             if cleaned.upper() == "OFF":
-                self.show_overlay = False
+                with self._lock:
+                    self.show_overlay = False
                 self._sync_layer_alphas()
                 self._notify()
                 return "OVERLAY: HIDDEN\r\n"
             if cleaned.upper() == "ON":
-                self.show_overlay = True
+                with self._lock:
+                    self.show_overlay = True
+                self._render_hud_pixbuf()
                 self._sync_layer_alphas()
                 self._notify()
                 return "OVERLAY: VISIBLE\r\n"
-            if cleaned:
+
+            with self._lock:
+                changed = cleaned != self.overlay_text
                 self.overlay_text = cleaned
                 self.show_overlay = True
                 self.cfg.overlay_text = cleaned
-                save_config(self.cfg, self.config_dir)
+            if changed:
+                with self._cfg_lock:
+                    save_config(self.cfg, self.config_dir)
             self._render_hud_pixbuf()
             self._sync_layer_alphas()
             self._notify()
-            return f"OVERLAY: {self.overlay_text}\r\n"
+            return f"OVERLAY: {cleaned}\r\n"
+
+    def _create_rtmps_transport(self, rtmps_key: str, initial_headers: List[bytes]) -> YouTubeRtmpsDualIngest:
+        sig = inspect.signature(YouTubeRtmpsDualIngest.__init__)
+        if "initial_headers" in sig.parameters:
+            return YouTubeRtmpsDualIngest(
+                stream_key=rtmps_key,
+                enable_backup=self.cfg.backup_ingest_enabled,
+                initial_headers=initial_headers,
+            )
+        tr = YouTubeRtmpsDualIngest(
+            stream_key=rtmps_key,
+            enable_backup=self.cfg.backup_ingest_enabled,
+        )
+        if initial_headers:
+            for ep in (getattr(tr, "primary", None), getattr(tr, "backup", None)):
+                if ep is not None and hasattr(ep, "_headers_cache"):
+                    with ep._lock:
+                        ep._headers_cache = list(initial_headers[:6])
+        return tr
+
+    def _stop_live_internal(self) -> bool:
+        with self._transport_lock:
+            was_live = self.live
+            old_hls = self.hls_transport
+            old_rtmps = self.rtmps_transport
+            self.hls_transport = None
+            self.rtmps_transport = None
+            self.live = False
+            self.transport_mode = "idle"
+            self._live_start_ts = 0.0
+
+        # Blocking transport .join() runs strictly outside _transport_lock and _lock
+        if old_hls is not None:
+            old_hls.stop()
+        if old_rtmps is not None:
+            old_rtmps.stop()
+        if self.cfg.auto_dnd:
+            self.guard.restore_dnd()
+        return was_live
 
     def start_live(self, mode: str = "rtmps") -> str:
         mode = mode.lower().strip()
         if mode not in ("rtmps", "hls", "dual"):
             mode = "rtmps"
 
-        with self._lock:
-            self.stop_live()
-            rtmps_key = load_stream_key("rtmps", self.config_dir)
-            hls_key = load_stream_key("hls", self.config_dir)
-
-            if mode in ("rtmps", "dual") and not rtmps_key:
-                return "ERROR: NO YOUTUBE STREAM KEY IN ~/.config/cpm-cast/youtube.key (SAVE IN CONNECT TAB OR RUN 'betterconnect key set')\r\n"
-            if mode in ("hls", "dual") and not hls_key:
-                return "ERROR: NO YOUTUBE HLS STREAM KEY IN ~/.config/cpm-cast/youtube.key (OR youtube_hls.key)\r\n"
+        with self._pipe_op_lock:
+            self._stop_live_internal()
+            rtmps_key: Optional[str] = None
+            hls_key: Optional[str] = None
+            if mode in ("rtmps", "dual"):
+                try:
+                    rtmps_key = load_stream_key("rtmps", self.config_dir)
+                except (ValueError, OSError) as exc:
+                    return f"ERROR: INVALID RTMPS STREAM KEY ({exc})\r\n"
+                if not rtmps_key:
+                    return "ERROR: NO YOUTUBE STREAM KEY IN ~/.config/cpm-cast/youtube.key (SAVE IN CONNECT TAB OR RUN 'betterconnect key set')\r\n"
+            if mode in ("hls", "dual"):
+                try:
+                    hls_key = load_stream_key("hls", self.config_dir)
+                except (ValueError, OSError) as exc:
+                    return f"ERROR: INVALID HLS STREAM KEY ({exc})\r\n"
+                if not hls_key:
+                    return "ERROR: NO YOUTUBE HLS STREAM KEY IN ~/.config/cpm-cast/youtube.key (OR youtube_hls.key)\r\n"
 
             if self.cfg.auto_dnd:
                 self.guard.engage_dnd()
 
+            new_rtmps: Optional[YouTubeRtmpsDualIngest] = None
+            new_hls: Optional[YouTubeHlsIngest] = None
             if mode in ("rtmps", "dual") and rtmps_key:
-                self.rtmps_transport = YouTubeRtmpsDualIngest(
-                    stream_key=rtmps_key,
-                    enable_backup=self.cfg.backup_ingest_enabled,
-                )
+                with self._flv_hdr_lock:
+                    cached_headers = list(self._flv_headers)
+                new_rtmps = self._create_rtmps_transport(rtmps_key, cached_headers)
             if mode in ("hls", "dual") and hls_key:
-                self.hls_transport = YouTubeHlsIngest(
+                new_hls = YouTubeHlsIngest(
                     stream_key=hls_key,
                     enable_backup=self.cfg.backup_ingest_enabled,
                 )
 
-            self.live = True
-            self.transport_mode = mode
-            self._live_start_ts = time.monotonic()
+            with self._transport_lock:
+                self.rtmps_transport = new_rtmps
+                self.hls_transport = new_hls
+                self.live = True
+                self.transport_mode = mode
+                self._live_start_ts = time.monotonic()
+
             self._render_hud_pixbuf()
             self._notify()
             return (
@@ -1143,18 +1650,8 @@ class BroadcastMediaEngine:
             )
 
     def stop_live(self) -> str:
-        with self._lock:
-            was_live = self.live
-            self.live = False
-            self.transport_mode = "idle"
-            if self.hls_transport is not None:
-                self.hls_transport.stop()
-                self.hls_transport = None
-            if self.rtmps_transport is not None:
-                self.rtmps_transport.stop()
-                self.rtmps_transport = None
-            if self.cfg.auto_dnd:
-                self.guard.restore_dnd()
+        with self._pipe_op_lock:
+            was_live = self._stop_live_internal()
             self._render_hud_pixbuf()
             self._notify()
             return (
@@ -1164,11 +1661,14 @@ class BroadcastMediaEngine:
             )
 
     def trigger_yt_failover(self) -> str:
+        with self._transport_lock:
+            hls = self.hls_transport
+            rtmps = self.rtmps_transport
         msgs = []
-        if self.hls_transport is not None:
-            msgs.append(self.hls_transport.trigger_failover_probe())
-        if self.rtmps_transport is not None:
-            msgs.append(self.rtmps_transport.trigger_failover_probe())
+        if hls is not None:
+            msgs.append(hls.trigger_failover_probe())
+        if rtmps is not None:
+            msgs.append(rtmps.trigger_failover_probe())
         if not msgs:
             return "YT FAILOVER: STREAM IS IDLE (START WITH LIVE RTMPS | LIVE HLS | LIVE DUAL)\r\n"
         self._notify()
@@ -1185,7 +1685,56 @@ class BroadcastMediaEngine:
         ]
         return "\r\n".join(lines) + "\r\n"
 
+    def _is_vault_ready(self) -> bool:
+        for kind in ("default", "rtmps", "hls"):
+            try:
+                if load_stream_key(kind, self.config_dir):
+                    return True
+            except Exception:
+                continue
+        return False
+
     def snapshot(self) -> Dict[str, Any]:
+        with self._transport_lock:
+            live = self.live
+            transport_mode = self.transport_mode
+            live_start_ts = self._live_start_ts
+            hls = self.hls_transport
+            rtmps = self.rtmps_transport
+
+        with self._rec_lock:
+            recording = self.recording
+            rec_bytes = self.recording_bytes
+            rec_path = self.recording_path
+            rec_start_ts = self._rec_start_ts
+
+        with self._hist_lock:
+            fps_measured = self._fps_measured
+            dropped = self.dropped_frames
+            audio_peak = self.audio_peak_pct
+            audio_peak_db = self.audio_peak_db
+            hist_fps = list(self._hist_fps)
+            hist_kbps = list(self._hist_kbps)
+            hist_audio = list(self._hist_audio)
+
+        with self._lock:
+            shield = self.shield
+            mic_on = self.mic_on
+            desk_on = self.desk_on
+            mic_gain = self.mic_gain
+            desk_gain = self.desk_gain
+            cam_on = self.cam_on
+            pip_corner = self.pip_corner
+            pip_size = self.pip_size_key
+            scene = self.scene
+            screen_attached = self.screen_attached
+            screen_label = self.screen_label
+            overlay_text = self.overlay_text
+            show_overlay = self.show_overlay
+            target_bitrate = self.cfg.bitrate_kbps
+            encoder_backend = self.encoder_backend
+            encoder_hw = self.encoder_hw
+
         primary_ok = False
         backup_ok = False
         primary_status = "IDLE"
@@ -1195,76 +1744,117 @@ class BroadcastMediaEngine:
         kbps = 0
         segments_sent = 0
         retries = 0
-        uptime = int(time.monotonic() - self._live_start_ts) if self.live and self._live_start_ts else 0
-        rec_sec = int(time.monotonic() - self._rec_start_ts) if self.recording and self._rec_start_ts else 0
+        primary_bytes = 0
+        backup_bytes = 0
+        active_role = "IDLE"
 
-        if self.hls_transport is not None:
-            ht = self.hls_transport.telemetry()
-            primary_ok = bool(ht["primary_ok"])
-            backup_ok = bool(ht["backup_ok"])
-            primary_status = str(ht["primary_status"])
-            backup_status = str(ht["backup_status"])
-            primary_rtt = float(ht["primary_rtt_ms"])
-            backup_rtt = float(ht["backup_rtt_ms"])
-            kbps = int(ht["kbps"])
-            segments_sent = int(ht["segments_sent"])
-            retries += int(ht["retries"])
+        now = time.monotonic()
+        uptime = int(now - live_start_ts) if live and live_start_ts else 0
+        rec_sec = int(now - rec_start_ts) if recording and rec_start_ts else 0
 
-        if self.rtmps_transport is not None:
-            rt = self.rtmps_transport.telemetry()
-            primary_ok = primary_ok or bool(rt["primary_ok"])
-            backup_ok = backup_ok or bool(rt["backup_ok"])
-            if self.hls_transport is None:
-                primary_status = str(rt["primary_status"])
-                backup_status = str(rt["backup_status"])
-                kbps = int(rt["kbps"])
-            retries += int(rt["retries"])
+        ht: Optional[Dict[str, Any]] = None
+        rt: Optional[Dict[str, Any]] = None
+        if hls is not None:
+            ht = hls.telemetry()
+            primary_ok = bool(ht.get("primary_ok", False))
+            backup_ok = bool(ht.get("backup_ok", False))
+            primary_status = str(ht.get("primary_status", "IDLE"))
+            backup_status = str(ht.get("backup_status", "IDLE"))
+            primary_rtt = float(ht.get("primary_rtt_ms", 0.0))
+            backup_rtt = float(ht.get("backup_rtt_ms", 0.0))
+            kbps = int(ht.get("kbps", 0))
+            segments_sent = int(ht.get("segments_sent", 0))
+            retries += int(ht.get("retries", 0))
+            primary_bytes += int(ht.get("primary_bytes", getattr(hls.primary.stats, "bytes_sent", 0)))
+            if hls.backup is not None:
+                backup_bytes += int(ht.get("backup_bytes", getattr(hls.backup.stats, "bytes_sent", 0)))
+            else:
+                backup_bytes += int(ht.get("backup_bytes", 0))
 
-        tcode = {"idle": 0, "rtmps": 1, "hls": 2, "dual": 3}.get(self.transport_mode, 0)
+        if rtmps is not None:
+            rt = rtmps.telemetry()
+            primary_ok = primary_ok or bool(rt.get("primary_ok", False))
+            backup_ok = backup_ok or bool(rt.get("backup_ok", False))
+            if hls is None:
+                primary_status = str(rt.get("primary_status", "IDLE"))
+                backup_status = str(rt.get("backup_status", "IDLE"))
+                primary_rtt = float(rt.get("primary_rtt_ms", 0.0))
+                backup_rtt = float(rt.get("backup_rtt_ms", 0.0))
+                kbps = int(rt.get("kbps", 0))
+            elif kbps == 0:
+                kbps = int(rt.get("kbps", 0))
+            retries += int(rt.get("retries", 0))
+            primary_bytes += int(rt.get("primary_bytes", getattr(rtmps.primary.stats, "bytes_sent", 0)))
+            if rtmps.backup is not None:
+                backup_bytes += int(rt.get("backup_bytes", getattr(rtmps.backup.stats, "bytes_sent", 0)))
+            else:
+                backup_bytes += int(rt.get("backup_bytes", 0))
+
+        if live or hls is not None or rtmps is not None:
+            if primary_ok and backup_ok:
+                active_role = "DUAL"
+            elif primary_ok:
+                active_role = "PRIMARY"
+            elif backup_ok:
+                active_role = "BACKUP"
+            elif ht is not None and "active_ingest_role" in ht:
+                active_role = str(ht["active_ingest_role"])
+            elif rt is not None and "active_ingest_role" in rt:
+                active_role = str(rt["active_ingest_role"])
+
+        tcode = {"idle": 0, "rtmps": 1, "hls": 2, "dual": 3}.get(transport_mode, 0)
         return {
-            "live": self.live,
-            "shield": self.shield,
-            "mic": self.mic_on,
-            "desktop": self.desk_on,
-            "mic_gain": round(self.mic_gain, 2),
-            "desk_gain": round(self.desk_gain, 2),
-            "camera": self.cam_on,
+            "live": live,
+            "shield": shield,
+            "mic": mic_on,
+            "desktop": desk_on,
+            "mic_gain": round(mic_gain, 2),
+            "desk_gain": round(desk_gain, 2),
+            "camera": cam_on,
             "camera_led_on": self._cam_pipe is not None,
-            "pip_corner": self.pip_corner,
-            "pip_size": self.pip_size_key,
+            "pip_corner": pip_corner,
+            "pip_size": pip_size,
+            "scene": scene,
+            "encoder_backend": encoder_backend,
+            "encoder_hw": encoder_hw,
+            "dnd_locked": bool(self.guard.dnd_locked),
+            "vault_ready": self._is_vault_ready(),
             "primary_ok": primary_ok,
             "backup_ok": backup_ok,
             "primary_status": primary_status,
             "backup_status": backup_status,
             "primary_rtt_ms": primary_rtt,
             "backup_rtt_ms": backup_rtt,
+            "active_ingest_role": active_role,
+            "primary_bytes": primary_bytes,
+            "backup_bytes": backup_bytes,
             "guard_tripped": self.guard.tripped,
             "guard_reason": self.guard.last_trip_reason,
-            "fps": self._fps_measured,
+            "fps": fps_measured,
             "target_fps": self.cfg.fps,
             "resolution": f"{self.cfg.width}x{self.cfg.height}",
             "kbps": kbps,
-            "target_bitrate_kbps": self.cfg.bitrate_kbps,
-            "dropped": self.dropped_frames,
-            "transport_mode": self.transport_mode,
+            "target_bitrate_kbps": target_bitrate,
+            "dropped": dropped,
+            "transport_mode": transport_mode,
             "transport_code": tcode,
-            "audio_peak": self.audio_peak_pct,
-            "audio_peak_db": round(self.audio_peak_db, 1),
+            "audio_peak": audio_peak,
+            "audio_peak_db": round(audio_peak_db, 1),
             "segments_sent": segments_sent,
             "retries": retries,
             "uptime_sec": uptime,
-            "screen_attached": self.screen_attached,
-            "screen_label": self.screen_label,
-            "overlay_text": self.overlay_text,
-            "show_overlay": self.show_overlay,
-            "recording": self.recording,
+            "screen_attached": screen_attached,
+            "screen_label": screen_label,
+            "overlay_text": overlay_text,
+            "show_overlay": show_overlay,
+            "recording": recording,
             "recording_sec": rec_sec,
-            "recording_mb": round(self.recording_bytes / (1024.0 * 1024.0), 2),
-            "recording_path": self.recording_path,
+            "recording_mb": round(rec_bytes / (1024.0 * 1024.0), 2),
+            "recording_path": rec_path,
             "history": {
-                "fps": list(self._hist_fps),
-                "kbps": list(self._hist_kbps),
-                "audio": list(self._hist_audio),
+                "fps": hist_fps,
+                "kbps": hist_kbps,
+                "audio": hist_audio,
             },
         }
 
@@ -1275,10 +1865,64 @@ class BroadcastMediaEngine:
             except Exception:
                 pass
 
+    def _dispatch_wayland_picker_async(self, use_restore: bool) -> str:
+        with self._portal_lock:
+            if self._portal_pick_inflight:
+                return "WAYLAND PICKER: ALREADY IN PROGRESS\r\n"
+            self._portal_pick_inflight = True
+            self._last_portal_error = ""
+
+        def _worker() -> None:
+            try:
+                self.attach_wayland_window(use_restore=use_restore)
+            except Exception as exc:
+                self._last_portal_error = str(exc)
+            finally:
+                with self._portal_lock:
+                    self._portal_pick_inflight = False
+
+        threading.Thread(
+            target=_worker,
+            name="bc-wayland-portal-pick",
+            daemon=True,
+        ).start()
+        if use_restore:
+            return "WAYLAND RESTORE: DISPATCHED ASYNC\r\n"
+        return "WAYLAND PICKER: DISPATCHED ASYNC (SELECT SOURCE IN PORTAL DIALOG)\r\n"
+
+    def restore_window_async(self) -> str:
+        """Dispatch Wayland ScreenCast restore asynchronously without blocking HTTP or IPC callers."""
+        return self._dispatch_wayland_picker_async(use_restore=True)
+
+    def _parse_pip_layout_arg(self, arg: str) -> Tuple[Optional[str], Optional[str]]:
+        corner_map = {"TL": "tl", "TR": "tr", "BL": "bl", "BR": "br"}
+        size_map = {
+            "S": "sm",
+            "SM": "sm",
+            "SMALL": "sm",
+            "M": "md",
+            "MD": "md",
+            "MED": "md",
+            "MEDIUM": "md",
+            "L": "lg",
+            "LG": "lg",
+            "LARGE": "lg",
+        }
+        corner: Optional[str] = None
+        size_key: Optional[str] = None
+        for tok in arg.strip().upper().replace(",", " ").split():
+            if tok in corner_map:
+                corner = corner_map[tok]
+            elif tok in size_map:
+                size_key = size_map[tok]
+        return corner, size_key
+
     def handle_bios_command(self, cmd: str, arg: str = "") -> Dict[str, Any]:
         msg = ""
         if cmd == "sync":
-            msg = f"BIOS LINKED: {self.screen_label}\r\n"
+            with self._lock:
+                lbl = self.screen_label
+            msg = f"BIOS LINKED: {lbl}\r\n"
         elif cmd == "live_rtmps":
             msg = self.start_live("rtmps")
         elif cmd == "live_hls":
@@ -1292,7 +1936,9 @@ class BroadcastMediaEngine:
         elif cmd == "shield_off":
             msg = self.set_shield(False)
         elif cmd == "shield_toggle":
-            msg = self.set_shield(not self.shield)
+            with self._lock:
+                cur_shield = self.shield
+            msg = self.set_shield(not cur_shield)
         elif cmd == "mic_on":
             msg = self.set_mic(True)
         elif cmd == "mic_off":
@@ -1310,10 +1956,52 @@ class BroadcastMediaEngine:
         elif cmd == "all_inputs":
             msg = self.set_all_inputs()
         elif cmd == "pick_window":
-            try:
-                msg = self.attach_wayland_window(use_restore=False)
-            except Exception as exc:
-                msg = f"WAYLAND PICKER: {exc}\r\n"
+            msg = self._dispatch_wayland_picker_async(use_restore=False)
+        elif cmd == "restore_window":
+            msg = self._dispatch_wayland_picker_async(use_restore=True)
+        elif cmd == "rec_start":
+            msg = self.start_recording()
+        elif cmd == "rec_stop":
+            msg = self.stop_recording()
+        elif cmd == "rec_status":
+            with self._rec_lock:
+                rec = self.recording
+                rec_bytes = self.recording_bytes
+                rec_path = self.recording_path
+                rec_start = self._rec_start_ts
+            mb = rec_bytes / (1024.0 * 1024.0)
+            sec = int(time.monotonic() - rec_start) if rec and rec_start else 0
+            if rec:
+                msg = f"REC: ACTIVE ({mb:.2f} MB, {sec}s) -> {rec_path}\r\n"
+            else:
+                msg = f"REC: IDLE (LAST={rec_path or 'NONE'})\r\n"
+        elif cmd == "pip_layout":
+            corner, size_key = self._parse_pip_layout_arg(arg)
+            if corner is not None or size_key is not None:
+                msg = self.set_pip_layout(corner=corner, size_key=size_key)
+            elif not arg.strip():
+                with self._lock:
+                    cur_c = self.pip_corner
+                    cur_s = self.pip_size_key
+                cam_w, cam_h, _x, _y = self._compute_cam_geometry()
+                msg = f"PIP LAYOUT: corner={cur_c.upper()} size={cur_s.upper()} ({cam_w}x{cam_h})\r\n"
+            else:
+                msg = "PIP USAGE: PIP [TL|TR|BL|BR] [S|M|L]\r\n"
+        elif cmd == "probe":
+            pf = run_youtube_preflight(timeout_sec=2.5)
+            lines = [f"YOUTUBE 4-POP TLS PREFLIGHT ({pf.get('recommendation', '')}):"]
+            for ep in pf.get("endpoints", []):
+                st_str = (
+                    f"OK {ep['rtt_ms']}ms {ep['tls_version']}"
+                    if ep.get("ok")
+                    else f"ERR ({ep.get('error', 'FAIL')})"
+                )
+                lines.append(f"  {ep['label']:<24} {ep['host']}:443  {st_str}")
+            lines.append(
+                f"  RECOMMENDED: {str(pf.get('recommended_protocol', 'rtmps')).upper()} "
+                f"@ {pf.get('recommended_bitrate_kbps', 6000)}k"
+            )
+            msg = "\r\n".join(lines) + "\r\n"
         elif cmd == "yt_failover":
             msg = self.trigger_yt_failover()
         elif cmd == "yt_status":
@@ -1355,6 +2043,12 @@ class BroadcastMediaEngine:
             except socket.timeout:
                 continue
             except OSError:
+                break
+            if self._ipc_stop.is_set():
+                try:
+                    conn.close()
+                except Exception:
+                    pass
                 break
             try:
                 conn.settimeout(2.0)

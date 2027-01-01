@@ -6,14 +6,15 @@ import json
 import os
 import stat
 import subprocess
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 
 CONFIG_DIR = Path(os.environ.get("CPMCAST_CONFIG_DIR", str(Path.home() / ".config" / "cpm-cast")))
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
 DEFAULT_IPC_SOCK = str(RUNTIME_DIR / f"cpm-cast-{os.getuid()}.sock")
+VALID_ENCODER_PREFERENCES = ("auto", "x264", "vaapi")
 
 
 @dataclass
@@ -24,6 +25,7 @@ class BroadcastConfig:
     bitrate_kbps: int = 6000
     audio_bitrate_bps: int = 128000
     default_transport: str = "rtmps"  # "rtmps" | "hls" | "dual"
+    encoder_preference: str = "auto"  # "auto" | "x264" | "vaapi"
     overlay_text: str = "BetterConnect  |  Nuclide Research |||"
     show_overlay: bool = True
     mic_device: str = ""
@@ -32,6 +34,7 @@ class BroadcastConfig:
     backup_ingest_enabled: bool = True
     auto_dnd: bool = True
     auto_guard_shield: bool = True
+    sensitive_patterns: List[str] = field(default_factory=list)
 
 
 def ensure_secure_dir(path: Path = CONFIG_DIR) -> Path:
@@ -40,53 +43,136 @@ def ensure_secure_dir(path: Path = CONFIG_DIR) -> Path:
     return path
 
 
-def detect_pipewire_audio_devices() -> Tuple[str, str]:
-    """Auto-detect default PipeWire Pulse microphone and speaker monitor node names."""
+def _assert_not_symlink(path: Path) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlinked security file: {path}")
+
+
+def _read_text_nofollow(path: Path) -> str:
+    _assert_not_symlink(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular file: {path}")
+        chunks: List[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8")
+    finally:
+        os.close(fd)
+
+
+def _write_text_nofollow_0600(path: Path, content: str, config_dir: Path) -> Path:
+    ensure_secure_dir(config_dir)
+    _assert_not_symlink(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular file: {path}")
+        os.fchmod(fd, 0o600)
+        data = content.encode("utf-8")
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+    finally:
+        os.close(fd)
+    return path
+
+
+def _pick_audio_devices(sources: List[str], monitors: List[str]) -> Tuple[str, str]:
     mic = ""
     desk = ""
+    for s in sources:
+        if "Mic1" in s or "Digital" in s:
+            mic = s
+            break
+    if not mic and sources:
+        mic = sources[0]
+    for m in monitors:
+        if "Speaker" in m or "analog" in m:
+            desk = m
+            break
+    if not desk and monitors:
+        desk = monitors[0]
+    return mic, desk
+
+
+def detect_pipewire_audio_devices() -> Tuple[str, str]:
+    """Auto-detect default PipeWire Pulse microphone and speaker monitor node names."""
+    sources: List[str] = []
+    monitors: List[str] = []
     try:
         raw = subprocess.check_output(["pw-dump"], text=True, timeout=4)
         nodes = json.loads(raw)
-        sinks = []
-        sources = []
-        for obj in nodes:
-            props = (obj.get("info") or {}).get("props") or {}
-            mc = props.get("media.class", "")
-            nname = props.get("node.name", "")
-            if not nname:
-                continue
-            if mc == "Audio/Source":
-                sources.append(nname)
-            elif mc == "Audio/Sink":
-                sinks.append(nname)
-        for s in sources:
-            if "Mic1" in s or "Digital" in s:
-                mic = s
-                break
-        if not mic and sources:
-            mic = sources[0]
-        for s in sinks:
-            if "Speaker" in s or "analog" in s:
-                desk = f"{s}.monitor"
-                break
-        if not desk and sinks:
-            desk = f"{sinks[0]}.monitor"
+        if isinstance(nodes, list):
+            for obj in nodes:
+                props = (obj.get("info") or {}).get("props") or {}
+                mc = props.get("media.class", "")
+                nname = props.get("node.name", "")
+                if not nname:
+                    continue
+                if mc == "Audio/Source":
+                    if nname.endswith(".monitor") or props.get("device.class") == "monitor":
+                        continue
+                    sources.append(nname)
+                elif mc == "Audio/Sink":
+                    monitors.append(f"{nname}.monitor")
     except Exception:
         pass
-    return mic, desk
+
+    if not sources or not monitors:
+        try:
+            pactl_out = subprocess.check_output(["pactl", "list", "short", "sources"], text=True, timeout=4)
+            p_sources: List[str] = []
+            p_monitors: List[str] = []
+            for line in pactl_out.splitlines():
+                parts = line.split()
+                if len(parts) < 2:
+                    continue
+                sname = parts[1].strip()
+                if not sname:
+                    continue
+                if sname.endswith(".monitor"):
+                    p_monitors.append(sname)
+                else:
+                    p_sources.append(sname)
+            if not sources:
+                sources = p_sources
+            if not monitors:
+                monitors = p_monitors
+        except Exception:
+            pass
+
+    return _pick_audio_devices(sources, monitors)
 
 
 def load_config(config_dir: Path = CONFIG_DIR) -> BroadcastConfig:
     ensure_secure_dir(config_dir)
     cfg_file = config_dir / "config.json"
+    _assert_not_symlink(cfg_file)
     cfg = BroadcastConfig()
     if cfg_file.exists():
+        raw_text = _read_text_nofollow(cfg_file)
         try:
-            data = json.loads(cfg_file.read_text(encoding="utf-8"))
-            for k, v in data.items():
-                if hasattr(cfg, k):
-                    setattr(cfg, k, v)
-        except Exception:
+            data = json.loads(raw_text)
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if k == "sensitive_patterns" and isinstance(v, list):
+                        cfg.sensitive_patterns = [str(item) for item in v if isinstance(item, str) and item]
+                    elif k == "encoder_preference" and isinstance(v, str):
+                        pref = v.strip().lower()
+                        cfg.encoder_preference = pref if pref in VALID_ENCODER_PREFERENCES else "auto"
+                    elif hasattr(cfg, k):
+                        setattr(cfg, k, v)
+        except json.JSONDecodeError:
             pass
     if not cfg.mic_device or not cfg.desktop_monitor_device:
         mic, desk = detect_pipewire_audio_devices()
@@ -98,11 +184,8 @@ def load_config(config_dir: Path = CONFIG_DIR) -> BroadcastConfig:
 
 
 def save_config(cfg: BroadcastConfig, config_dir: Path = CONFIG_DIR) -> Path:
-    ensure_secure_dir(config_dir)
     cfg_file = config_dir / "config.json"
-    cfg_file.write_text(json.dumps(asdict(cfg), indent=2) + "\n", encoding="utf-8")
-    os.chmod(cfg_file, 0o600)
-    return cfg_file
+    return _write_text_nofollow_0600(cfg_file, json.dumps(asdict(cfg), indent=2) + "\n", config_dir)
 
 
 def _key_file(kind: str, config_dir: Path = CONFIG_DIR) -> Path:
@@ -113,20 +196,19 @@ def _key_file(kind: str, config_dir: Path = CONFIG_DIR) -> Path:
     return config_dir / "youtube.key"
 
 
+def validate_stream_key(key: str) -> str:
+    if not isinstance(key, str) or not key:
+        raise ValueError("Stream key cannot be empty")
+    if "\r" in key or "\n" in key or "\x00" in key or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in key):
+        raise ValueError("Stream key cannot contain CRLF, NUL, control characters, or whitespace")
+    return key
+
+
 def save_stream_key(key: str, kind: str = "default", config_dir: Path = CONFIG_DIR) -> Path:
     """Persist YouTube stream key with strict 0600 permissions outside any git repository."""
-    cleaned = key.strip()
-    if not cleaned:
-        raise ValueError("Stream key cannot be empty")
-    ensure_secure_dir(config_dir)
+    cleaned = validate_stream_key(key)
     kf = _key_file(kind, config_dir)
-    fd = os.open(str(kf), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, (cleaned + "\n").encode("utf-8"))
-    finally:
-        os.close(fd)
-    os.chmod(kf, 0o600)
-    return kf
+    return _write_text_nofollow_0600(kf, cleaned + "\n", config_dir)
 
 
 def load_stream_key(kind: str = "default", config_dir: Path = CONFIG_DIR) -> Optional[str]:
@@ -135,8 +217,9 @@ def load_stream_key(kind: str = "default", config_dir: Path = CONFIG_DIR) -> Opt
     if kind in ("hls", "rtmps"):
         candidates.append(_key_file("default", config_dir))
     for kf in candidates:
+        _assert_not_symlink(kf)
         if kf.exists():
-            val = kf.read_text(encoding="utf-8").strip()
+            val = _read_text_nofollow(kf).strip()
             if val:
                 return val
     return None
@@ -147,17 +230,36 @@ def key_vault_status(config_dir: Path = CONFIG_DIR) -> Dict[str, Any]:
     out: Dict[str, Any] = {"config_dir": str(config_dir), "keys": {}}
     for kind in ("default", "rtmps", "hls"):
         kf = _key_file(kind, config_dir)
-        if kf.exists():
-            st = kf.stat()
-            mode_oct = oct(stat.S_IMODE(st.st_mode))
-            val = kf.read_text(encoding="utf-8").strip()
+        if kf.is_symlink():
             out["keys"][kind] = {
-                "present": bool(val),
-                "mode": mode_oct,
-                "mode_ok": stat.S_IMODE(st.st_mode) == 0o600,
-                "length": len(val),
-                "masked": f"{'*' * max(0, len(val) - 4)}{val[-4:]}" if len(val) >= 4 else "****",
+                "present": False,
+                "mode": None,
+                "mode_ok": False,
+                "symlink_rejected": True,
+                "length": 0,
+                "masked": "",
             }
+            continue
+        if kf.exists():
+            try:
+                st = kf.lstat()
+                mode_oct = oct(stat.S_IMODE(st.st_mode))
+                val = _read_text_nofollow(kf).strip()
+                out["keys"][kind] = {
+                    "present": bool(val),
+                    "mode": mode_oct,
+                    "mode_ok": stat.S_IMODE(st.st_mode) == 0o600,
+                    "length": len(val),
+                    "masked": f"{'*' * (len(val) - 4)}{val[-4:]}" if len(val) >= 8 else "****",
+                }
+            except (OSError, ValueError):
+                out["keys"][kind] = {
+                    "present": False,
+                    "mode": None,
+                    "mode_ok": False,
+                    "length": 0,
+                    "masked": "",
+                }
         else:
             out["keys"][kind] = {"present": False, "mode": None, "mode_ok": True, "length": 0, "masked": ""}
     out["any_key_ready"] = any(v["present"] for v in out["keys"].values())
@@ -166,18 +268,55 @@ def key_vault_status(config_dir: Path = CONFIG_DIR) -> Dict[str, Any]:
 
 def load_portal_restore_token(config_dir: Path = CONFIG_DIR) -> str:
     p = config_dir / "portal_restore.json"
+    _assert_not_symlink(p)
     if not p.exists():
         return ""
+    raw_text = _read_text_nofollow(p)
     try:
-        return str(json.loads(p.read_text(encoding="utf-8")).get("restore_token", ""))
-    except Exception:
+        data = json.loads(raw_text)
+        return str(data.get("restore_token", "")) if isinstance(data, dict) else ""
+    except json.JSONDecodeError:
         return ""
 
 
 def save_portal_restore_token(token: str, config_dir: Path = CONFIG_DIR) -> None:
+    p = config_dir / "portal_restore.json"
+    _assert_not_symlink(p)
     if not token:
         return
-    ensure_secure_dir(config_dir)
-    p = config_dir / "portal_restore.json"
-    p.write_text(json.dumps({"restore_token": token}, indent=2) + "\n", encoding="utf-8")
-    os.chmod(p, 0o600)
+    _write_text_nofollow_0600(p, json.dumps({"restore_token": token}, indent=2) + "\n", config_dir)
+
+
+def load_privacy_rules(config_dir: Path = CONFIG_DIR) -> List[str]:
+    p = config_dir / "privacy_rules.json"
+    _assert_not_symlink(p)
+    if not p.exists():
+        return []
+    raw_text = _read_text_nofollow(p)
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return []
+    items = data.get("patterns", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    cleaned: List[str] = []
+    seen = set()
+    for item in items:
+        if isinstance(item, str) and item.strip():
+            norm = item.lower()
+            if norm not in seen:
+                seen.add(norm)
+                cleaned.append(norm)
+    return cleaned
+
+
+def save_privacy_rules(patterns: Iterable[str], config_dir: Path = CONFIG_DIR) -> Path:
+    p = config_dir / "privacy_rules.json"
+    cleaned: List[str] = []
+    seen = set()
+    for item in patterns:
+        if isinstance(item, str) and item.strip():
+            norm = item.lower()
+            if norm not in seen:
+                seen.add(norm)
+                cleaned.append(norm)
+    return _write_text_nofollow_0600(p, json.dumps({"patterns": cleaned}, indent=2) + "\n", config_dir)

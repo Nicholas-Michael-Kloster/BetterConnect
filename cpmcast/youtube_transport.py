@@ -10,7 +10,7 @@ import ssl
 import threading
 import time
 import urllib.parse
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass
 from typing import Deque, Dict, List, Optional, Tuple
 
 import gi
@@ -25,6 +25,15 @@ YOUTUBE_RTMPS_PRIMARY_BASE = "rtmps://a.rtmps.youtube.com/live2"
 YOUTUBE_RTMPS_BACKUP_BASE = "rtmps://b.rtmps.youtube.com/live2?backup=1"
 
 
+def _validate_stream_key(stream_key: str) -> str:
+    """Validate stream_key against empty values, whitespace, CR/LF, NUL, and control chars."""
+    if not isinstance(stream_key, str) or not stream_key:
+        raise ValueError("Invalid stream key: must be a non-empty string")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in stream_key):
+        raise ValueError("Invalid stream key: whitespace and control characters are not permitted")
+    return stream_key
+
+
 @dataclass
 class EndpointStats:
     name: str
@@ -36,6 +45,81 @@ class EndpointStats:
     errors: int = 0
     last_status: str = "IDLE"
     last_ok_ts: float = 0.0
+
+
+@dataclass
+class IngestTelemetry:
+    protocol: str
+    primary_ok: bool
+    backup_ok: bool
+    primary_rtt_ms: float
+    backup_rtt_ms: float
+    primary_status: str
+    backup_status: str
+    segments_sent: int
+    retries: int
+    kbps: int
+    uptime_sec: int
+    active_ingest_role: str = "IDLE"
+    primary_bytes: int = 0
+    backup_bytes: int = 0
+
+    def to_dict(self) -> Dict[str, object]:
+        return asdict(self)
+
+
+def _build_ingest_telemetry(
+    protocol: str,
+    started_ts: float,
+    primary: EndpointStats,
+    backup: Optional[EndpointStats],
+    rtt_precision: int = 1,
+) -> IngestTelemetry:
+    up = max(0.001, time.monotonic() - started_ts)
+    p_ok = bool(primary.ok)
+    b_ok = bool(backup.ok) if backup is not None else False
+    if p_ok and b_ok:
+        role = "DUAL"
+    elif p_ok:
+        role = "PRIMARY"
+    elif b_ok:
+        role = "BACKUP"
+    else:
+        role = "IDLE"
+
+    p_bytes = int(primary.bytes_sent)
+    b_bytes = int(backup.bytes_sent) if backup is not None else 0
+    p_segs = int(primary.segments_sent)
+    b_segs = int(backup.segments_sent) if backup is not None else 0
+
+    if role == "PRIMARY":
+        active_bytes = p_bytes
+        active_segs = p_segs
+    elif role == "BACKUP":
+        active_bytes = b_bytes
+        active_segs = b_segs
+    else:
+        active_bytes = max(p_bytes, b_bytes)
+        active_segs = max(p_segs, b_segs)
+
+    kbps = int((active_bytes * 8) / (up * 1000.0))
+    retries = int(primary.retries) + (int(backup.retries) if backup is not None else 0)
+    return IngestTelemetry(
+        protocol=protocol,
+        primary_ok=p_ok,
+        backup_ok=b_ok,
+        primary_rtt_ms=round(float(primary.rtt_ms), rtt_precision),
+        backup_rtt_ms=round(float(backup.rtt_ms), rtt_precision) if backup is not None else 0.0,
+        primary_status=primary.last_status,
+        backup_status=backup.last_status if backup is not None else "DISABLED",
+        segments_sent=active_segs,
+        retries=retries,
+        kbps=kbps,
+        uptime_sec=int(up),
+        active_ingest_role=role,
+        primary_bytes=p_bytes,
+        backup_bytes=b_bytes,
+    )
 
 
 @dataclass
@@ -57,6 +141,7 @@ class _HlsUploaderWorker:
         copy_index: int,
         timeout_sec: float = 8.0,
     ) -> None:
+        _validate_stream_key(stream_key)
         self.name = name
         self.base_url = base_url.rstrip("/")
         self.stream_key = stream_key
@@ -74,7 +159,8 @@ class _HlsUploaderWorker:
     def _build_path(self, filename: str) -> str:
         # Per YouTube HLS ingest specification: filename after file= MUST NOT be URL-encoded.
         base_path = self._parsed.path or "/http_upload_hls"
-        return f"{base_path}?cid={self.stream_key}&copy={self.copy_index}&file={filename}"
+        safe_key = urllib.parse.quote(self.stream_key, safe="-_.~")
+        return f"{base_path}?cid={safe_key}&copy={self.copy_index}&file={filename}"
 
     def _connect(self) -> http.client.HTTPConnection:
         if self._conn is not None:
@@ -199,6 +285,7 @@ class YouTubeHlsIngest:
         primary_base: str = YOUTUBE_HLS_PRIMARY_BASE,
         backup_base: str = YOUTUBE_HLS_BACKUP_BASE,
     ) -> None:
+        _validate_stream_key(stream_key)
         self.stream_key = stream_key
         self.enable_backup = enable_backup
         self.target_seg_sec = target_seg_sec
@@ -211,6 +298,7 @@ class YouTubeHlsIngest:
         self._started_ts = time.monotonic()
         self._running = True
         self._prefer_backup = False
+        self._failover_count = 0
 
         self.primary = _HlsUploaderWorker("primary", primary_base, stream_key, copy_index=0)
         self.backup = (
@@ -297,29 +385,22 @@ class YouTubeHlsIngest:
         return seg
 
     def trigger_failover_probe(self) -> str:
+        self._failover_count += 1
         self._prefer_backup = not self._prefer_backup
         self.primary._reset_conn()
         if self.backup is not None:
             self.backup._reset_conn()
         role = "BACKUP(copy=1)" if self._prefer_backup else "PRIMARY(copy=0)"
-        return f"YT HLS FAILOVER RE-ANCHORED -> ACTIVE {role} (BOTH COPIES STREAMING)"
+        return f"YT HLS FAILOVER RE-ANCHORED -> ACTIVE {role} (COPIES={2 if self.backup else 1}, PROBES={self._failover_count})"
 
     def telemetry(self) -> Dict[str, object]:
-        up = max(0.001, time.monotonic() - self._started_ts)
-        kbps = int((self.primary.stats.bytes_sent * 8) / (up * 1000.0))
-        return {
-            "protocol": "HLS-PUT-DUAL" if self.backup else "HLS-PUT",
-            "primary_ok": self.primary.stats.ok,
-            "backup_ok": self.backup.stats.ok if self.backup else False,
-            "primary_rtt_ms": round(self.primary.stats.rtt_ms, 1),
-            "backup_rtt_ms": round(self.backup.stats.rtt_ms, 1) if self.backup else 0.0,
-            "primary_status": self.primary.stats.last_status,
-            "backup_status": self.backup.stats.last_status if self.backup else "DISABLED",
-            "segments_sent": self.primary.stats.segments_sent,
-            "retries": self.primary.stats.retries + (self.backup.stats.retries if self.backup else 0),
-            "kbps": kbps,
-            "uptime_sec": int(up),
-        }
+        return _build_ingest_telemetry(
+            protocol="HLS-PUT-DUAL" if self.backup else "HLS-PUT",
+            started_ts=self._started_ts,
+            primary=self.primary.stats,
+            backup=self.backup.stats if self.backup else None,
+            rtt_precision=1,
+        ).to_dict()
 
     def stop(self) -> None:
         with self._lock:
@@ -339,7 +420,12 @@ class _IsolatedRtmpsEndpoint:
     without ever interrupting the master compositor/encoder or sibling endpoint.
     """
 
-    def __init__(self, name: str, location_url: str) -> None:
+    def __init__(
+        self,
+        name: str,
+        location_url: str,
+        initial_headers: Optional[List[bytes]] = None,
+    ) -> None:
         self.name = name
         self._location_url = location_url  # Kept strictly in memory, never in argv/logs
         self.stats = EndpointStats(name=name)
@@ -350,14 +436,21 @@ class _IsolatedRtmpsEndpoint:
         self._pipeline: Optional[Gst.Pipeline] = None
         self._appsrc: Optional[Gst.Element] = None
         self._sink: Optional[Gst.Element] = None
+        self._bus: Optional[Gst.Bus] = None
+        self._bus_handler_ids: List[int] = []
         self._last_attempt = 0.0
+        self._connect_started_ts = 0.0
+        self._handshake_recorded = False
         self._backoff = 1.0
-        self._headers_cache: List[bytes] = []
+        self._headers_cache: List[bytes] = [bytes(h) for h in (initial_headers or []) if h][:8]
         self._start_pipeline()
 
     def _start_pipeline(self) -> None:
         self._teardown_pipeline()
-        self._last_attempt = time.monotonic()
+        now = time.monotonic()
+        self._last_attempt = now
+        self._connect_started_ts = now
+        self._handshake_recorded = False
         pipe = Gst.Pipeline.new(f"rtmps-{self.name}")
         appsrc = Gst.ElementFactory.make("appsrc", "src")
         queue_el = Gst.ElementFactory.make("queue", "q")
@@ -389,8 +482,10 @@ class _IsolatedRtmpsEndpoint:
 
         bus = pipe.get_bus()
         bus.add_signal_watch()
-        bus.connect("message::error", self._on_bus_error)
-        bus.connect("message::eos", self._on_bus_eos)
+        err_hid = bus.connect("message::error", self._on_bus_error)
+        eos_hid = bus.connect("message::eos", self._on_bus_eos)
+        self._bus = bus
+        self._bus_handler_ids = [err_hid, eos_hid]
 
         pipe.set_state(Gst.State.PLAYING)
         self._pipeline = pipe
@@ -416,6 +511,24 @@ class _IsolatedRtmpsEndpoint:
 
     def _teardown_pipeline(self) -> None:
         if self._pipeline is not None:
+            bus = self._bus
+            if bus is None:
+                try:
+                    bus = self._pipeline.get_bus()
+                except Exception:
+                    bus = None
+            if bus is not None:
+                for hid in self._bus_handler_ids:
+                    try:
+                        bus.disconnect(hid)
+                    except Exception:
+                        pass
+                try:
+                    bus.remove_signal_watch()
+                except Exception:
+                    pass
+            self._bus = None
+            self._bus_handler_ids = []
             try:
                 self._pipeline.set_state(Gst.State.NULL)
             except Exception:
@@ -426,9 +539,9 @@ class _IsolatedRtmpsEndpoint:
 
     def push_flv_buffer(self, data: bytes, is_header: bool, is_keyframe: bool) -> None:
         with self._lock:
-            if not self._running:
+            if not self._running or not data:
                 return
-            if is_header and len(self._headers_cache) < 6:
+            if is_header and len(self._headers_cache) < 8:
                 self._headers_cache.append(data)
 
             if not self._connected:
@@ -443,23 +556,33 @@ class _IsolatedRtmpsEndpoint:
                 return
 
             if self._need_headers:
-                if not is_header and not is_keyframe:
-                    return
-                for hdr in self._headers_cache:
-                    buf = Gst.Buffer.new_wrapped(hdr)
-                    self._appsrc.emit("push-buffer", buf)
-                self._need_headers = False
                 if is_header:
                     return
+                if not is_keyframe:
+                    return
+                for hdr in self._headers_cache:
+                    hbuf = Gst.Buffer.new_wrapped(hdr)
+                    hret = self._appsrc.emit("push-buffer", hbuf)
+                    if hret != Gst.FlowReturn.OK:
+                        self._connected = False
+                        self.stats.ok = False
+                        self.stats.last_status = f"FLOW_{hret.value_nick}"
+                        return
+                self._need_headers = False
 
             buf = Gst.Buffer.new_wrapped(data)
             ret = self._appsrc.emit("push-buffer", buf)
             if ret == Gst.FlowReturn.OK:
+                now = time.monotonic()
                 self.stats.bytes_sent += len(data)
                 self.stats.ok = True
                 self.stats.last_status = "STREAMING"
-                self.stats.last_ok_ts = time.monotonic()
+                self.stats.last_ok_ts = now
                 self._backoff = 1.0
+                if not self._handshake_recorded and self._connect_started_ts > 0.0:
+                    elapsed_ms = (now - self._connect_started_ts) * 1000.0
+                    self.stats.rtt_ms = round(elapsed_ms, 3)
+                    self._handshake_recorded = True
             else:
                 self._connected = False
                 self.stats.ok = False
@@ -486,47 +609,69 @@ class _IsolatedRtmpsEndpoint:
 class YouTubeRtmpsDualIngest:
     """Simultaneous Primary + Backup YouTube RTMPS transport with isolated reconnects."""
 
-    def __init__(self, stream_key: str, enable_backup: bool = True) -> None:
+    def __init__(
+        self,
+        stream_key: str,
+        enable_backup: bool = True,
+        initial_headers: Optional[List[bytes]] = None,
+    ) -> None:
+        _validate_stream_key(stream_key)
         self._started_ts = time.monotonic()
+        self._failover_count = 0
+        seeded_headers = [bytes(h) for h in (initial_headers or []) if h]
+        self._has_seeded_headers = len(seeded_headers) > 0
         self.primary = _IsolatedRtmpsEndpoint(
-            "primary", f"{YOUTUBE_RTMPS_PRIMARY_BASE}/{stream_key}"
+            "primary",
+            f"{YOUTUBE_RTMPS_PRIMARY_BASE}/{stream_key}",
+            initial_headers=seeded_headers,
         )
         self.backup = (
-            _IsolatedRtmpsEndpoint("backup", f"{YOUTUBE_RTMPS_BACKUP_BASE}/{stream_key}")
+            _IsolatedRtmpsEndpoint(
+                "backup",
+                f"{YOUTUBE_RTMPS_BACKUP_BASE}/{stream_key}",
+                initial_headers=seeded_headers,
+            )
             if enable_backup
             else None
         )
         self._seen_chunks = 0
 
-    def push_flv_chunk(self, data: bytes, is_delta: bool) -> None:
-        # First 3 chunks from flvmux contain FLV header + onMetaData + AVC/AAC sequence headers
-        is_header = self._seen_chunks < 3
+    def push_flv_chunk(
+        self,
+        data: bytes,
+        is_delta: bool = True,
+        is_header: Optional[bool] = None,
+    ) -> None:
+        if not data:
+            return
+        if is_header is None:
+            # First 3 chunks from flvmux contain FLV header + onMetaData + AVC/AAC sequence headers
+            # unless initial_headers was already pre-seeded on late start.
+            resolved_is_header = False if self._has_seeded_headers else (self._seen_chunks < 3)
+        else:
+            resolved_is_header = bool(is_header)
         self._seen_chunks += 1
         is_keyframe = not is_delta
-        self.primary.push_flv_buffer(data, is_header=is_header, is_keyframe=is_keyframe)
+        self.primary.push_flv_buffer(data, is_header=resolved_is_header, is_keyframe=is_keyframe)
         if self.backup is not None:
-            self.backup.push_flv_buffer(data, is_header=is_header, is_keyframe=is_keyframe)
+            self.backup.push_flv_buffer(data, is_header=resolved_is_header, is_keyframe=is_keyframe)
 
     def trigger_failover_probe(self) -> str:
+        self._failover_count += 1
         self.primary.force_reconnect()
-        return "YT RTMPS PRIMARY RE-HANDSHAKE TRIGGERED (BACKUP CONTINUES ZERO-DROP)"
+        return (
+            f"YT RTMPS PRIMARY RE-HANDSHAKE TRIGGERED "
+            f"(BACKUP CONTINUES ZERO-DROP, PROBES={self._failover_count})"
+        )
 
     def telemetry(self) -> Dict[str, object]:
-        up = max(0.001, time.monotonic() - self._started_ts)
-        kbps = int((self.primary.stats.bytes_sent * 8) / (up * 1000.0))
-        return {
-            "protocol": "RTMPS-DUAL" if self.backup else "RTMPS",
-            "primary_ok": self.primary.stats.ok,
-            "backup_ok": self.backup.stats.ok if self.backup else False,
-            "primary_rtt_ms": 0.0,
-            "backup_rtt_ms": 0.0,
-            "primary_status": self.primary.stats.last_status,
-            "backup_status": self.backup.stats.last_status if self.backup else "DISABLED",
-            "segments_sent": 0,
-            "retries": self.primary.stats.retries + (self.backup.stats.retries if self.backup else 0),
-            "kbps": kbps,
-            "uptime_sec": int(up),
-        }
+        return _build_ingest_telemetry(
+            protocol="RTMPS-DUAL" if self.backup else "RTMPS",
+            started_ts=self._started_ts,
+            primary=self.primary.stats,
+            backup=self.backup.stats if self.backup else None,
+            rtt_precision=2,
+        ).to_dict()
 
     def stop(self) -> None:
         self.primary.stop()

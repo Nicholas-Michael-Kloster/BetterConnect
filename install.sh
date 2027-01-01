@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BetterConnect (Nuclide Research |||) one-command Linux desktop & CLI installer
+# BetterConnect 2.2 (CPM-CAST 2.2 | Nuclide Research |||) one-command Linux desktop & CLI installer
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,7 +10,7 @@ fi
 APP_DIR="$HOME/.local/share/applications"
 ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
 
-echo "[BetterConnect] Building C99 Z80 CP/M 2.2 kernel and 11 Drive A: .COM binaries..."
+echo "[BetterConnect 2.2 / CPM-CAST 2.2] Building C99 Z80 CP/M 2.2 kernel and 14 Drive A: .COM binaries..."
 make -C "$REPO_DIR" all
 
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
@@ -30,7 +30,7 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
   gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 fi
 
-echo "[BetterConnect] Installed:"
+echo "[BetterConnect 2.2] Installed (CPM-CAST 2.2 | Nuclide Research |||):"
 echo "  CLI:     $BIN_DIR/betterconnect (alias: $BIN_DIR/cpm-cast)"
 echo "  Desktop: $APP_DIR/com.nuclide.betterconnect.desktop"
 echo "  Icon:    $ICON_DIR/com.nuclide.betterconnect.svg"

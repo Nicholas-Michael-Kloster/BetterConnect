@@ -1,4 +1,4 @@
-/* BetterConnect v2.0 Obsidian Optical Studio Client (strict CSP, zero inline scripts) */
+/* BetterConnect 2.2 Obsidian Optical Studio Client (strict CSP, zero inline styles/scripts) */
 
 (function () {
   "use strict";
@@ -7,7 +7,10 @@
   const TOKEN = params.get("t") || "";
   let selectedProto = "rtmps";
   let lastState = null;
+  let lastHistory = null;
   let toastTimer = null;
+  let mjpegRetryCount = 0;
+  let mjpegRetryTimer = null;
 
   const $ = (id) => document.getElementById(id);
 
@@ -19,13 +22,32 @@
     return h === "00" ? `${m}:${r}` : `${h}:${m}:${r}`;
   }
 
+  function fmtBytes(bytes) {
+    const n = Math.max(0, Number(bytes) || 0);
+    if (n >= 1048576) return `${(n / 1048576).toFixed(1)} MB`;
+    return `${Math.round(n / 1024)} KB`;
+  }
+
   function showToast(msg) {
     const el = $("toast");
     if (!el || !msg) return;
-    el.textContent = msg.trim().split("\n")[0].slice(0, 110);
+    el.textContent = String(msg).trim().split("\n")[0].slice(0, 110);
     el.classList.remove("hidden");
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => el.classList.add("hidden"), 2800);
+  }
+
+  function showAlert(msg) {
+    const bar = $("status-alert");
+    const txt = $("status-alert-text");
+    if (!bar || !txt) return;
+    txt.textContent = String(msg || "Request failed").slice(0, 160);
+    bar.classList.remove("hidden");
+  }
+
+  function clearAlert() {
+    const bar = $("status-alert");
+    if (bar) bar.classList.add("hidden");
   }
 
   function appendLog(text) {
@@ -38,9 +60,25 @@
     pre.scrollTop = pre.scrollHeight;
   }
 
+  async function parseResponse(res) {
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (_err) {
+      data = null;
+    }
+    if (!res.ok || (data && data.ok === false)) {
+      const msg = (data && (data.error || data.message)) || `HTTP ${res.status}`;
+      showAlert(msg);
+      throw new Error(msg);
+    }
+    clearAlert();
+    return data || {};
+  }
+
   async function apiGet(path) {
     const res = await fetch(path, { headers: { "X-BC-Token": TOKEN } });
-    return res.json();
+    return parseResponse(res);
   }
 
   async function apiPost(path, payload) {
@@ -52,7 +90,7 @@
       },
       body: JSON.stringify(payload || {}),
     });
-    return res.json();
+    return parseResponse(res);
   }
 
   async function runCpm(cmd) {
@@ -67,7 +105,9 @@
       const firstLine = (res.output || "").trim().split(/\r?\n/).pop();
       if (firstLine) showToast(firstLine);
     } catch (err) {
-      appendLog(`ERR: ${err}\n`);
+      const msg = err && err.message ? err.message : String(err);
+      appendLog(`ERR: ${msg}\n`);
+      showToast(`CP/M error: ${msg}`);
     }
   }
 
@@ -77,28 +117,40 @@
       if (res.state) applyState(res.state);
       if (res.message) showToast(res.message);
     } catch (err) {
-      showToast(`Action error: ${err}`);
+      const msg = err && err.message ? err.message : String(err);
+      showToast(`Action error: ${msg}`);
     }
   }
 
   function drawSparkline(history) {
     const canvas = $("telemetry-chart");
     if (!canvas || !history) return;
+    lastHistory = history;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(240, Math.round(rect.width * dpr));
+    const w = Math.max(200, Math.round(rect.width * dpr));
     const h = Math.max(70, Math.round(rect.height * dpr));
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
     }
     const ctx = canvas.getContext("2d");
+    if (!ctx) return;
     ctx.clearRect(0, 0, w, h);
 
     const padX = 8 * dpr;
     const padY = 10 * dpr;
     const plotW = w - padX * 2;
     const plotH = h - padY * 2;
+
+    const rawMax = Math.max(8000, ...(history.kbps || [0]));
+    const targetMax = Math.ceil(rawMax / 1000) * 1000;
+    const maxEl = $("chart-max");
+    const midEl = $("chart-mid");
+    const minEl = $("chart-min");
+    if (maxEl) maxEl.textContent = `${targetMax}k`;
+    if (midEl) midEl.textContent = `${Math.round(targetMax / 2)}k`;
+    if (minEl) minEl.textContent = "0k";
 
     // Subtle horizontal gridlines
     ctx.strokeStyle = "rgba(255, 255, 255, 0.07)";
@@ -137,7 +189,6 @@
       ctx.fill();
     }
 
-    const targetMax = Math.max(8000, ...(history.kbps || [0]));
     plotSeries(history.fps || [], 35, "#81C995", "rgba(129, 201, 149, 0.14)");
     plotSeries(history.audio || [], 100, "#F472B6", "rgba(244, 114, 182, 0.16)");
     plotSeries(history.kbps || [], targetMax, "#60A5FA", "rgba(96, 165, 250, 0.22)");
@@ -164,17 +215,74 @@
       if (!ids) return;
       const rttEl = $(ids[0]);
       const barEl = $(ids[1]);
+      if (!rttEl || !barEl) return;
       if (ep.ok) {
         rttEl.textContent = `${ep.rtt_ms} ms`;
         rttEl.classList.remove("err");
         const pct = Math.max(12, Math.min(100, Math.round(100 - ep.rtt_ms / 3.5)));
-        barEl.style.width = `${pct}%`;
+        barEl.value = pct;
       } else {
         rttEl.textContent = ep.error || "ERR";
         rttEl.classList.add("err");
-        barEl.style.width = "0%";
+        barEl.value = 0;
       }
     });
+  }
+
+  function syncMonitorPoster() {
+    const img = $("monitor-img");
+    const poster = $("monitor-poster");
+    if (!img || !poster) return;
+    if (img.complete && img.naturalWidth > 0) {
+      poster.classList.add("hidden");
+    }
+  }
+
+  function initMonitorStream() {
+    const img = $("monitor-img");
+    const poster = $("monitor-poster");
+    const pTitle = $("monitor-poster-title");
+    const pSub = $("monitor-poster-sub");
+    if (!img) return;
+
+    const connectStream = () => {
+      const suffix = mjpegRetryCount > 0 ? `&r=${Date.now()}` : "";
+      img.src = `/preview.mjpg?t=${encodeURIComponent(TOKEN)}${suffix}`;
+    };
+
+    img.addEventListener("load", () => {
+      mjpegRetryCount = 0;
+      if (mjpegRetryTimer) {
+        clearTimeout(mjpegRetryTimer);
+        mjpegRetryTimer = null;
+      }
+      if (poster) poster.classList.add("hidden");
+    });
+
+    img.addEventListener("error", () => {
+      if (poster) poster.classList.remove("hidden");
+      if (mjpegRetryCount >= 8) {
+        if (pTitle) pTitle.textContent = "PREVIEW STREAM STANDBY";
+        if (pSub) pSub.textContent = "Local preview paused after 8 retries.";
+        return;
+      }
+      const delay = Math.min(8000, 500 * Math.pow(2, Math.min(mjpegRetryCount, 4)));
+      mjpegRetryCount += 1;
+      if (pTitle) pTitle.textContent = "RECONNECTING PREVIEW BUS";
+      if (pSub) pSub.textContent = `Retry ${mjpegRetryCount}/8 in ${delay} ms...`;
+      if (mjpegRetryTimer) clearTimeout(mjpegRetryTimer);
+      mjpegRetryTimer = setTimeout(connectStream, delay);
+    });
+
+    connectStream();
+  }
+
+  function activeSceneFromEngine(eng) {
+    if (eng.scene) return eng.scene;
+    if (eng.shield) return "shield";
+    if (eng.screen_attached && eng.camera) return "screen_pip";
+    if (eng.screen_attached) return "fullscreen";
+    return "standby";
   }
 
   function applyState(data) {
@@ -182,6 +290,8 @@
     const eng = data.engine || {};
     const vault = data.vault || {};
     const audit = data.audit || {};
+
+    syncMonitorPoster();
 
     // Readiness pills
     const pSrc = $("pill-source");
@@ -223,7 +333,10 @@
     $("monitor-frame").classList.toggle("shield-border", Boolean(eng.shield));
     const upPill = $("hud-uptime-pill");
     upPill.classList.toggle("hidden", !eng.live);
-    if (eng.live) upPill.textContent = `ON AIR · ${eng.transport_mode.toUpperCase()} · ${fmtDuration(eng.uptime_sec)}`;
+    if (eng.live) {
+      const protoLabel = String(eng.transport_mode || "idle").toUpperCase();
+      upPill.textContent = `ON AIR · ${protoLabel} · ${fmtDuration(eng.uptime_sec)}`;
+    }
 
     // KPI tiles
     $("kpi-fps").textContent = String(eng.fps || 0);
@@ -231,9 +344,11 @@
     $("kpi-kbps").textContent = String(eng.kbps || 0);
     $("kpi-kbps-sub").textContent = `Target ${eng.target_bitrate_kbps || 6000} CBR`;
     $("kpi-audio").textContent = String(eng.audio_peak_db ?? -60);
-    $("dock-proto-tag").textContent = eng.live ? eng.transport_mode.toUpperCase() : "STANDBY";
+    $("dock-proto-tag").textContent = eng.live
+      ? String(eng.transport_mode || "live").toUpperCase()
+      : "STANDBY";
 
-    // Primary Action Trio buttons
+    // Primary Action Trio + Scene Presets
     const btnLive = $("btn-go-live");
     btnLive.textContent = eng.live ? "Stop Live" : "Go Live";
     btnLive.classList.toggle("is-live", Boolean(eng.live));
@@ -241,6 +356,33 @@
     const btnSh = $("btn-shield");
     btnSh.textContent = eng.shield ? "Shield ON · F12" : "Shield · F12";
     btnSh.classList.toggle("is-active", Boolean(eng.shield));
+
+    const currentScene = activeSceneFromEngine(eng);
+    document.querySelectorAll(".scene-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.scene === currentScene);
+    });
+
+    // Live Primary / Backup Transport Badges
+    const role = String(eng.active_ingest_role || (eng.live ? "PRIMARY" : "IDLE")).toUpperCase();
+    const roleBadge = $("badge-ingest-role");
+    const priBadge = $("badge-primary-tx");
+    const bakBadge = $("badge-backup-tx");
+    if (roleBadge) {
+      roleBadge.textContent = `ROLE ${role}`;
+      roleBadge.classList.toggle("live", Boolean(eng.live));
+    }
+    if (priBadge) {
+      const pStatus = eng.primary_ok ? "OK" : (eng.live ? "DOWN" : "IDLE");
+      priBadge.textContent = `PRI ${pStatus} · ${fmtBytes(eng.primary_bytes)}`;
+      priBadge.classList.toggle("ok", Boolean(eng.primary_ok));
+      priBadge.classList.toggle("warn", Boolean(eng.live && !eng.primary_ok));
+    }
+    if (bakBadge) {
+      const bStatus = eng.backup_ok ? "OK" : (eng.live ? "DOWN" : "IDLE");
+      bakBadge.textContent = `BAK ${bStatus} · ${fmtBytes(eng.backup_bytes)}`;
+      bakBadge.classList.toggle("ok", Boolean(eng.backup_ok));
+      bakBadge.classList.toggle("warn", Boolean(eng.live && !eng.backup_ok));
+    }
 
     // Recording button
     const btnRec = $("btn-rec");
@@ -279,7 +421,7 @@
     $("lbl-mic-gain").textContent = `${mg}%`;
     $("lbl-desk-gain").textContent = `${dg}%`;
 
-    $("vu-fill").style.width = `${Math.max(0, Math.min(100, eng.audio_peak || 0))}%`;
+    $("vu-fill").value = Math.max(0, Math.min(100, eng.audio_peak || 0));
     $("vu-text").textContent = `${Number(eng.audio_peak_db ?? -60).toFixed(1)} dB`;
 
     const led = $("lbl-cam-led");
@@ -321,8 +463,23 @@
     });
   }
 
+  function initChartObserver() {
+    const canvas = $("telemetry-chart");
+    if (!canvas || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (lastHistory) drawSparkline(lastHistory);
+    });
+    ro.observe(canvas.parentElement || canvas);
+  }
+
   function bindEvents() {
     initTabs();
+    initChartObserver();
+
+    const dismissBtn = $("btn-dismiss-alert");
+    if (dismissBtn) {
+      dismissBtn.addEventListener("click", clearAlert);
+    }
 
     $("btn-go-live").addEventListener("click", () => {
       if (lastState && lastState.engine && lastState.engine.live) {
@@ -333,19 +490,32 @@
     });
     $("btn-shield").addEventListener("click", () => runCpm("SHIELD TOGGLE"));
     $("btn-pick-window").addEventListener("click", () => runCpm("WINDOW"));
+    $("btn-restore-window").addEventListener("click", () => studioAction("restore_window"));
     $("btn-failover").addEventListener("click", () => runCpm("YT FAILOVER"));
     $("btn-rec").addEventListener("click", () => studioAction("rec_toggle"));
 
+    document.querySelectorAll(".scene-btn").forEach((b) => {
+      b.addEventListener("click", () => studioAction("scene", { scene: b.dataset.scene }));
+    });
+
     $("btn-probe").addEventListener("click", async () => {
       showToast("Probing 4 YouTube TLSv1.3 POPs...");
-      const res = await apiPost("/api/probe", {});
-      if (res.state) applyState(res.state);
-      if (res.preflight) showToast(res.preflight.recommendation);
+      try {
+        const res = await apiPost("/api/probe", {});
+        if (res.state) applyState(res.state);
+        if (res.preflight) showToast(res.preflight.recommendation);
+      } catch (err) {
+        showToast(`Probe error: ${err.message || err}`);
+      }
     });
 
     $("btn-open-yt").addEventListener("click", async () => {
-      await apiPost("/api/open-youtube", {});
-      showToast("Opened YouTube Studio in browser");
+      try {
+        await apiPost("/api/open-youtube", {});
+        showToast("Opened YouTube Studio in browser");
+      } catch (err) {
+        showToast(`Browser launch error: ${err.message || err}`);
+      }
     });
 
     document.querySelectorAll("#proto-choices .choice-pill").forEach((b) => {
@@ -363,16 +533,21 @@
 
     $("btn-save-key").addEventListener("click", async () => {
       const inp = $("input-key");
+      const kindEl = $("select-key-kind");
       const val = inp.value.trim();
       if (!val) {
         showToast("Paste your YouTube Stream Key first");
         return;
       }
-      const kind = selectedProto === "hls" ? "hls" : "default";
-      const res = await apiPost("/api/key", { key: val, kind });
-      inp.value = "";
-      if (res.state) applyState(res.state);
-      showToast(res.message || "Key saved (0600)");
+      const kind = kindEl ? kindEl.value : "default";
+      try {
+        const res = await apiPost("/api/key", { key: val, kind });
+        inp.value = "";
+        if (res.state) applyState(res.state);
+        showToast(res.message || "Key saved (0600)");
+      } catch (err) {
+        showToast(`Key error: ${err.message || err}`);
+      }
     });
 
     // Studio Mixer events
@@ -442,19 +617,16 @@
     try {
       const state = await apiGet("/api/state");
       applyState(state);
-    } catch (_err) {
-      // transient poll error ignored
+    } catch (err) {
+      showAlert(`Telemetry poll error: ${err && err.message ? err.message : err}`);
     }
     setTimeout(pollLoop, 500);
   }
 
   function boot() {
-    const img = $("monitor-img");
-    if (img) {
-      img.src = `/preview.mjpg?t=${encodeURIComponent(TOKEN)}`;
-    }
-    appendLog("BetterConnect v2.0  [Nuclide Research |||]\n");
-    appendLog("ISO C99 Z80 CPU + CP/M 2.2 BDOS/BIOS (0x40..0x4A) ONLINE\n");
+    initMonitorStream();
+    appendLog("BetterConnect 2.2 [Nuclide Research |||]\n");
+    appendLog("ISO C99 Z80 CPU + CP/M 2.2 BDOS/BIOS (0x40..0x4C) ONLINE\n");
     appendLog("Press F12 anytime for instant 1-frame Privacy Shield.\n\n");
     bindEvents();
     pollLoop();

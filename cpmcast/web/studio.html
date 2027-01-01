@@ -14,15 +14,15 @@
         <img class="brand-icon" src="/icon.svg" alt="BetterConnect icon" width="28" height="28">
         <div class="brand-copy">
           <span class="brand-app">BetterConnect</span>
-          <span class="brand-dot" aria-hidden="true">·</span>
+          <span class="brand-dot" aria-hidden="true">&middot;</span>
           <span class="brand-org">Nuclide Research <span class="triad-bars"><span class="bar-b">|</span><span class="bar-w">|</span><span class="bar-p">|</span></span></span>
         </div>
       </div>
 
       <nav class="ready-strip" aria-label="Broadcast readiness">
-        <span id="pill-source" class="ready-pill">1 · Pick Source</span>
-        <span id="pill-key" class="ready-pill">2 · Stream Key</span>
-        <span id="pill-yt" class="ready-pill">3 · YouTube TLS</span>
+        <span id="pill-source" class="ready-pill">1 &middot; Pick Source</span>
+        <span id="pill-key" class="ready-pill">2 &middot; Stream Key</span>
+        <span id="pill-yt" class="ready-pill">3 &middot; YouTube TLS</span>
       </nav>
 
       <div class="header-status">
@@ -36,23 +36,34 @@
   </header>
 
   <main class="studio-shell">
+    <div id="status-alert" class="status-alert hidden" role="alert">
+      <span class="alert-tag">FAULT</span>
+      <span id="status-alert-text" class="alert-text"></span>
+      <button id="btn-dismiss-alert" class="chip-btn" type="button">Dismiss</button>
+    </div>
+
     <div class="golden-stage">
       <!-- LEFT MAIN STAGE (31fr): Live Monitor + Determined Analytics Telemetry Dock -->
       <section class="stage-col" aria-label="Live broadcast stage">
         <div class="monitor-frame" id="monitor-frame">
           <img id="monitor-img" class="monitor-img" alt="BetterConnect live broadcast monitor">
+          <div id="monitor-poster" class="monitor-poster">
+            <div class="poster-triad" aria-hidden="true"><span></span><span></span><span></span></div>
+            <span id="monitor-poster-title" class="poster-title">OBSIDIAN STANDBY FEED</span>
+            <span id="monitor-poster-sub" class="poster-sub">Connecting to local MJPEG preview bus...</span>
+          </div>
           <div class="monitor-hud-top">
             <div class="glass-pill" id="hud-spec">
               <span class="glass-dot" id="hud-dot"></span>
-              <span id="hud-spec-text">1920x1080 · 30 FPS</span>
+              <span id="hud-spec-text">1920x1080 &middot; 30 FPS</span>
             </div>
             <div class="glass-pill" id="hud-source-pill">
               <span id="hud-source-text">Obsidian Standby Canvas</span>
             </div>
           </div>
           <div class="monitor-hud-bottom">
-            <div class="glass-pill glass-pill-pink hidden" id="hud-shield-pill">PRIVACY SHIELD ACTIVE · F12 TO RESUME</div>
-            <div class="glass-pill hidden" id="hud-uptime-pill">ON AIR · 00:00:00</div>
+            <div class="glass-pill glass-pill-pink hidden" id="hud-shield-pill">PRIVACY SHIELD ACTIVE &middot; F12 TO RESUME</div>
+            <div class="glass-pill hidden" id="hud-uptime-pill">ON AIR &middot; 00:00:00</div>
           </div>
         </div>
 
@@ -76,7 +87,7 @@
                 <span class="scale-pill-val" id="kpi-fps">0</span>
                 <span class="scale-pill-tag">FPS</span>
               </div>
-              <span class="scale-pill-desc" id="kpi-fps-sub">Target 30 · 0 drop</span>
+              <span class="scale-pill-desc" id="kpi-fps-sub">Target 30 &middot; 0 drop</span>
             </div>
             <div class="scale-pill silver">
               <div class="scale-pill-top">
@@ -102,19 +113,33 @@
           </div>
 
           <div class="spark-wrap">
-            <canvas id="telemetry-chart" class="spark-canvas" width="760" height="108"></canvas>
+            <div class="spark-axis" aria-hidden="true">
+              <span id="chart-max">8000k</span>
+              <span id="chart-mid">4000k</span>
+              <span id="chart-min">0k</span>
+            </div>
+            <canvas id="telemetry-chart" class="spark-canvas" width="760" height="108" aria-label="Broadcast bitrate, FPS, and audio telemetry chart"></canvas>
           </div>
         </div>
       </section>
 
-      <!-- RIGHT STUDIO RAIL (19fr): Persistent Action Trio + Rule-of-3 Segmented Panels -->
+      <!-- RIGHT STUDIO RAIL (19fr): Persistent Action Trio + Scene Presets + Segmented Panels -->
       <aside class="rail-col" aria-label="Broadcast controls">
         <div class="card action-hero-card">
           <div class="action-trio">
             <button id="btn-go-live" class="btn-pill btn-primary" type="button">Go Live</button>
-            <button id="btn-shield" class="btn-pill btn-pink" type="button">Shield · F12</button>
+            <button id="btn-shield" class="btn-pill btn-pink" type="button">Shield &middot; F12</button>
             <button id="btn-pick-window" class="btn-pill btn-ghost" type="button">Pick Window</button>
+            <button id="btn-restore-window" class="btn-pill btn-ghost" type="button" title="Restore previous Wayland portal capture token">Restore Source</button>
           </div>
+
+          <div class="scene-row" role="group" aria-label="Scene presets">
+            <button class="scene-btn" data-scene="screen_pip" type="button">Screen + PiP</button>
+            <button class="scene-btn" data-scene="fullscreen" type="button">Full Screen</button>
+            <button class="scene-btn" data-scene="shield" type="button">Shield Slate</button>
+            <button class="scene-btn active" data-scene="standby" type="button">Standby</button>
+          </div>
+
           <div class="rail-subrow">
             <div class="seg-control" role="tablist" aria-label="Studio sections">
               <button class="seg-btn" role="tab" data-tab="connect" aria-selected="true" type="button">Connect</button>
@@ -134,26 +159,32 @@
             </div>
           </div>
 
+          <div class="transport-badges" id="transport-badges">
+            <span class="tx-badge" id="badge-ingest-role">ROLE IDLE</span>
+            <span class="tx-badge" id="badge-primary-tx">PRI 0 KB</span>
+            <span class="tx-badge" id="badge-backup-tx">BAK 0 KB</span>
+          </div>
+
           <div class="pop-grid">
             <div class="pop-tile" id="pop-rtmps-pri">
               <div class="pop-top"><span class="pop-name">RTMPS Primary</span><span class="pop-rtt" id="rtt-rp">--</span></div>
-              <div class="pop-bar"><div class="pop-fill" id="bar-rp"></div></div>
+              <progress class="pop-progress" id="bar-rp" max="100" value="0" aria-label="RTMPS Primary latency quality"></progress>
               <span class="pop-host">a.rtmps.youtube.com</span>
             </div>
             <div class="pop-tile" id="pop-rtmps-bak">
               <div class="pop-top"><span class="pop-name">RTMPS Backup</span><span class="pop-rtt" id="rtt-rb">--</span></div>
-              <div class="pop-bar"><div class="pop-fill" id="bar-rb"></div></div>
+              <progress class="pop-progress" id="bar-rb" max="100" value="0" aria-label="RTMPS Backup latency quality"></progress>
               <span class="pop-host">b.rtmps.youtube.com</span>
             </div>
             <div class="pop-tile" id="pop-hls-pri">
               <div class="pop-top"><span class="pop-name">HLS Primary</span><span class="pop-rtt" id="rtt-hp">--</span></div>
-              <div class="pop-bar"><div class="pop-fill" id="bar-hp"></div></div>
-              <span class="pop-host">a.upload.youtube.com · copy=0</span>
+              <progress class="pop-progress" id="bar-hp" max="100" value="0" aria-label="HLS Primary latency quality"></progress>
+              <span class="pop-host">a.upload.youtube.com &middot; copy=0</span>
             </div>
             <div class="pop-tile" id="pop-hls-bak">
               <div class="pop-top"><span class="pop-name">HLS Backup</span><span class="pop-rtt" id="rtt-hb">--</span></div>
-              <div class="pop-bar"><div class="pop-fill" id="bar-hb"></div></div>
-              <span class="pop-host">b.upload.youtube.com · copy=1</span>
+              <progress class="pop-progress" id="bar-hb" max="100" value="0" aria-label="HLS Backup latency quality"></progress>
+              <span class="pop-host">b.upload.youtube.com &middot; copy=1</span>
             </div>
           </div>
 
@@ -172,7 +203,7 @@
           <div class="field-group">
             <div class="field-row-head">
               <span class="field-label">CBR Video Bitrate</span>
-              <span class="field-hint">Closed GOP · 2.00s IDR</span>
+              <span class="field-hint">Closed GOP &middot; 2.00s IDR</span>
             </div>
             <div class="pill-choice-row" id="bitrate-choices">
               <button class="choice-pill" data-kbps="4500" type="button">4500 kbps</button>
@@ -186,7 +217,12 @@
               <span class="field-label">YouTube Stream Key Vault (0600)</span>
               <span class="field-hint mono-val" id="vault-status-text">Not Set</span>
             </div>
-            <div class="input-action-row">
+            <div class="input-action-row key-input-row">
+              <select id="select-key-kind" class="studio-select" aria-label="Stream key kind">
+                <option value="default">default</option>
+                <option value="rtmps">rtmps</option>
+                <option value="hls">hls</option>
+              </select>
               <input id="input-key" class="studio-input" type="password" autocomplete="off" placeholder="Paste YouTube Stream Key (never shown or logged)">
               <button id="btn-save-key" class="btn-pill btn-subtle-sm" type="button">Save 0600</button>
             </div>
@@ -217,7 +253,7 @@
               </label>
               <span class="mono-val" id="lbl-mic-gain">100%</span>
             </div>
-            <input id="rng-mic-gain" class="studio-range" type="range" min="0" max="150" value="100">
+            <input id="rng-mic-gain" class="studio-range" type="range" min="0" max="150" value="100" aria-label="Microphone gain">
           </div>
 
           <div class="mixer-channel">
@@ -228,11 +264,11 @@
               </label>
               <span class="mono-val" id="lbl-desk-gain">100%</span>
             </div>
-            <input id="rng-desk-gain" class="studio-range" type="range" min="0" max="150" value="100">
+            <input id="rng-desk-gain" class="studio-range" type="range" min="0" max="150" value="100" aria-label="Desktop audio gain">
           </div>
 
           <div class="vu-strip">
-            <div class="vu-track"><div id="vu-fill" class="vu-fill"></div></div>
+            <progress id="vu-fill" class="vu-progress" max="100" value="0" aria-label="Audio output VU level"></progress>
             <span id="vu-text" class="mono-val">-60.0 dB</span>
           </div>
 
@@ -275,7 +311,7 @@
               </label>
             </div>
             <div class="input-action-row">
-              <input id="input-overlay" class="studio-input" type="text" value="BetterConnect  |  Nuclide Research |||" placeholder="Broadcast ticker text">
+              <input id="input-overlay" class="studio-input" type="text" value="BetterConnect  |  Nuclide Research |||" placeholder="Broadcast ticker text" aria-label="Lower-third broadcast bar text">
               <button id="btn-apply-overlay" class="btn-pill btn-subtle-sm" type="button">Apply</button>
             </div>
           </div>
@@ -284,7 +320,7 @@
         <!-- TAB 3: CP/M KERNEL & MONO AUDIT -->
         <section id="tab-cpm" class="card panel-body hidden" role="tabpanel">
           <div class="section-head">
-            <h3 class="section-title">Z80 CP/M 2.2 Kernel · Drive A:</h3>
+            <h3 class="section-title">Z80 CP/M 2.2 Kernel &middot; Drive A:</h3>
             <span id="lbl-z80-meta" class="mono-tag">READY</span>
           </div>
 
@@ -293,6 +329,9 @@
             <button class="chip-btn" data-cpm="STATUS" type="button">STATUS</button>
             <button class="chip-btn" data-cpm="AUDIT" type="button">AUDIT</button>
             <button class="chip-btn" data-cpm="YT" type="button">YT</button>
+            <button class="chip-btn" data-cpm="REC STATUS" type="button">REC</button>
+            <button class="chip-btn" data-cpm="PIP" type="button">PIP</button>
+            <button class="chip-btn" data-cpm="PROBE" type="button">PROBE</button>
             <button class="chip-btn" data-cpm="HELP" type="button">HELP</button>
           </div>
 
@@ -300,7 +339,7 @@
 
           <div class="input-action-row">
             <span class="cpm-prompt">A&gt;</span>
-            <input id="input-cpm" class="studio-input mono-input" type="text" placeholder="STATUS | SHIELD ON | MIXER ALL | LIVE RTMPS">
+            <input id="input-cpm" class="studio-input mono-input" type="text" placeholder="STATUS | SHIELD ON | MIXER ALL | REC ON | PIP TL LG" aria-label="CP/M command input">
             <button id="btn-run-cpm" class="btn-pill btn-subtle-sm" type="button">Run</button>
           </div>
 

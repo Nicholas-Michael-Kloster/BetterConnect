@@ -7,7 +7,7 @@ import ssl
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 YOUTUBE_ENDPOINTS = (
@@ -28,6 +28,12 @@ class ProbeResult:
     rtt_ms: float
     tls_version: str
     error: str = ""
+    tls_cipher: str = ""
+    tcp_rtt_ms: float = 0.0
+    tls_rtt_ms: float = 0.0
+
+
+PreflightResult = ProbeResult
 
 
 def probe_tls_endpoint(
@@ -36,14 +42,22 @@ def probe_tls_endpoint(
     port: int,
     label: str,
     timeout_sec: float = 3.5,
+    ssl_context: Optional[ssl.SSLContext] = None,
 ) -> ProbeResult:
-    ctx = ssl.create_default_context()
+    ctx = ssl_context if ssl_context is not None else ssl.create_default_context()
     t0 = time.monotonic()
+    tcp_rtt_ms = 0.0
     try:
         with socket.create_connection((host, port), timeout=timeout_sec) as raw:
+            t_tcp = time.monotonic()
+            tcp_rtt_ms = round((t_tcp - t0) * 1000.0, 2)
             with ctx.wrap_socket(raw, server_hostname=host) as tls:
-                rtt = round((time.monotonic() - t0) * 1000.0, 1)
+                t_tls = time.monotonic()
+                tls_rtt_ms = round((t_tls - t_tcp) * 1000.0, 2)
+                rtt = round((t_tls - t0) * 1000.0, 2)
                 ver = tls.version() or "TLS"
+                cipher_info = tls.cipher()
+                cipher = str(cipher_info[0]) if cipher_info else ""
                 return ProbeResult(
                     key=key,
                     label=label,
@@ -52,9 +66,14 @@ def probe_tls_endpoint(
                     ok=True,
                     rtt_ms=rtt,
                     tls_version=ver,
+                    tls_cipher=cipher,
+                    tcp_rtt_ms=tcp_rtt_ms,
+                    tls_rtt_ms=tls_rtt_ms,
                 )
     except Exception as exc:
-        rtt = round((time.monotonic() - t0) * 1000.0, 1)
+        t_err = time.monotonic()
+        rtt = round((t_err - t0) * 1000.0, 2)
+        tls_rtt_ms = round(max(0.0, (t_err - t0) * 1000.0 - tcp_rtt_ms), 2) if tcp_rtt_ms > 0.0 else 0.0
         return ProbeResult(
             key=key,
             label=label,
@@ -64,27 +83,42 @@ def probe_tls_endpoint(
             rtt_ms=rtt,
             tls_version="",
             error=type(exc).__name__,
+            tls_cipher="",
+            tcp_rtt_ms=tcp_rtt_ms,
+            tls_rtt_ms=tls_rtt_ms,
         )
 
 
-def run_youtube_preflight(timeout_sec: float = 3.5) -> Dict[str, Any]:
-    """Probe all four YouTube Live ingest servers concurrently over TLS."""
+def run_youtube_preflight(
+    timeout_sec: float = 3.5,
+    endpoints: Optional[Sequence[Tuple[str, str, int, str]]] = None,
+    ssl_context: Optional[ssl.SSLContext] = None,
+) -> Dict[str, Any]:
+    """Probe YouTube Live ingest servers concurrently over TLS (supports custom endpoints)."""
+    target_endpoints = list(YOUTUBE_ENDPOINTS if endpoints is None else endpoints)
     results: List[ProbeResult] = []
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futs = [
-            pool.submit(probe_tls_endpoint, k, h, p, lbl, timeout_sec)
-            for k, h, p, lbl in YOUTUBE_ENDPOINTS
-        ]
-        for fut in futs:
-            results.append(fut.result())
+    if target_endpoints:
+        workers = max(1, min(8, len(target_endpoints)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [
+                pool.submit(probe_tls_endpoint, k, h, p, lbl, timeout_sec, ssl_context)
+                for k, h, p, lbl in target_endpoints
+            ]
+            for fut in futs:
+                results.append(fut.result())
 
     by_key = {r.key: r for r in results}
-    rtmps_dual_ok = by_key["rtmps_primary"].ok and by_key["rtmps_backup"].ok
-    hls_dual_ok = by_key["hls_primary"].ok and by_key["hls_backup"].ok
-    ok_rtts = [r.rtt_ms for r in results if r.ok]
-    avg_rtt = round(sum(ok_rtts) / len(ok_rtts), 1) if ok_rtts else 0.0
+    rtmps_p = by_key.get("rtmps_primary")
+    rtmps_b = by_key.get("rtmps_backup")
+    hls_p = by_key.get("hls_primary")
+    hls_b = by_key.get("hls_backup")
+    rtmps_dual_ok = bool(rtmps_p and rtmps_p.ok and rtmps_b and rtmps_b.ok)
+    hls_dual_ok = bool(hls_p and hls_p.ok and hls_b and hls_b.ok)
 
-    if avg_rtt == 0.0:
+    ok_rtts = [r.rtt_ms for r in results if r.ok]
+    avg_rtt = round(sum(ok_rtts) / len(ok_rtts), 2) if ok_rtts else 0.0
+
+    if not ok_rtts:
         recommendation = "OFFLINE (check network connection before going live)"
         recommended_bitrate = 4500
         recommended_protocol = "rtmps"
@@ -102,7 +136,7 @@ def run_youtube_preflight(timeout_sec: float = 3.5) -> Dict[str, Any]:
         recommended_protocol = "hls" if hls_dual_ok else "rtmps"
 
     return {
-        "all_ok": all(r.ok for r in results),
+        "all_ok": bool(results) and all(r.ok for r in results),
         "rtmps_dual_ok": rtmps_dual_ok,
         "hls_dual_ok": hls_dual_ok,
         "avg_rtt_ms": avg_rtt,

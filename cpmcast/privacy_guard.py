@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
-from .config import CONFIG_DIR, key_vault_status
+from .config import (
+    CONFIG_DIR,
+    _read_text_nofollow,
+    key_vault_status,
+    load_privacy_rules,
+)
 
 
 DEFAULT_SENSITIVE_PATTERNS = (
@@ -28,7 +34,51 @@ DEFAULT_SENSITIVE_PATTERNS = (
     "youtube.key",
     "youtube_hls.key",
     "youtube_rtmps.key",
+    "/.env",
+    " .env",
+    "=.env",
+    "gnupg",
+    "aws/credentials",
+    ".netrc",
+    ".npmrc",
+    "service-account",
 )
+
+EXACT_ENTRYPOINT_SUFFIXES = (
+    "bin/betterconnect",
+    "bin/cpm-cast",
+    "bin/cpm-kernel",
+)
+
+STREAM_KEY_ENV_VARS = (
+    "YOUTUBE_STREAM_KEY",
+    "YOUTUBE_KEY",
+    "YT_STREAM_KEY",
+    "BETTERCONNECT_STREAM_KEY",
+    "CPMCAST_STREAM_KEY",
+    "RTMPS_STREAM_KEY",
+    "HLS_STREAM_KEY",
+)
+
+
+def _is_betterconnect_entrypoint(args: List[str]) -> bool:
+    if not args:
+        return False
+    exe = args[0].lower().replace("\\", "/")
+    if any(exe == suffix or exe.endswith("/" + suffix) for suffix in EXACT_ENTRYPOINT_SUFFIXES):
+        return True
+    base0 = exe.rsplit("/", 1)[-1]
+    if base0.startswith("python"):
+        for idx, tok in enumerate(args[1:], start=1):
+            tl = tok.lower().replace("\\", "/")
+            if tl == "-m" and idx + 1 < len(args):
+                if args[idx + 1].lower() == "cpmcast.deck_ui":
+                    return True
+            if any(tl == suffix or tl.endswith("/" + suffix) for suffix in ("bin/betterconnect", "bin/cpm-cast")):
+                return True
+            if not tl.startswith("-"):
+                break
+    return False
 
 
 class PrivacyGuard:
@@ -39,10 +89,15 @@ class PrivacyGuard:
         on_trip: Optional[Callable[[str], None]] = None,
         config_dir: Path = CONFIG_DIR,
         patterns: tuple[str, ...] = DEFAULT_SENSITIVE_PATTERNS,
+        extra_patterns: Optional[Iterable[str]] = None,
     ) -> None:
         self.on_trip = on_trip
         self.config_dir = config_dir
-        self.patterns = tuple(p.lower() for p in patterns)
+        self._base_patterns = tuple(p.lower() for p in patterns if isinstance(p, str) and p.strip())
+        self._extra_patterns = tuple(
+            p.lower() for p in (extra_patterns or ()) if isinstance(p, str) and p.strip()
+        )
+        self.patterns = self._effective_patterns()
         self._stop_ev = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
@@ -52,6 +107,35 @@ class PrivacyGuard:
         self.last_trip_reason: str = ""
         self._own_uid = os.getuid()
         self._own_pid = os.getpid()
+
+    def _load_config_patterns(self) -> List[str]:
+        cfg_file = self.config_dir / "config.json"
+        if cfg_file.is_symlink() or not cfg_file.exists():
+            return []
+        try:
+            data = json.loads(_read_text_nofollow(cfg_file))
+        except (OSError, ValueError, json.JSONDecodeError):
+            return []
+        if not isinstance(data, dict):
+            return []
+        raw = data.get("sensitive_patterns", [])
+        if not isinstance(raw, list):
+            return []
+        return [p.lower() for p in raw if isinstance(p, str) and p.strip()]
+
+    def _effective_patterns(self) -> tuple[str, ...]:
+        merged: List[str] = []
+        seen = set()
+        try:
+            file_rules = load_privacy_rules(self.config_dir)
+        except (OSError, ValueError):
+            file_rules = []
+        cfg_rules = self._load_config_patterns()
+        for pat in (*self._base_patterns, *self._extra_patterns, *cfg_rules, *file_rules):
+            if pat not in seen:
+                seen.add(pat)
+                merged.append(pat)
+        return tuple(merged)
 
     def _gsettings_get_banners(self) -> Optional[bool]:
         try:
@@ -110,11 +194,14 @@ class PrivacyGuard:
         proc_root = Path("/proc")
         if not proc_root.is_dir():
             return hits
+        own_pid = os.getpid()
+        active_patterns = self._effective_patterns()
+        self.patterns = active_patterns
         for entry in proc_root.iterdir():
             if not entry.name.isdigit():
                 continue
             pid = int(entry.name)
-            if pid == self._own_pid:
+            if pid == self._own_pid or pid == own_pid:
                 continue
             try:
                 st = entry.stat()
@@ -123,10 +210,11 @@ class PrivacyGuard:
                 raw = (entry / "cmdline").read_bytes()
                 if not raw:
                     continue
-                cmd = raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").lower()
-                if "cpm-cast" in cmd or "cpm_cast" in cmd or "cpmcast" in cmd:
+                args = [a.decode("utf-8", errors="ignore") for a in raw.split(b"\x00") if a]
+                if _is_betterconnect_entrypoint(args):
                     continue
-                for pat in self.patterns:
+                cmd = raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").lower()
+                for pat in active_patterns:
                     if pat in cmd:
                         hits.append(f"pid={pid}:{pat}")
                         break
@@ -134,18 +222,42 @@ class PrivacyGuard:
                 continue
         return hits
 
+    def _vault_key_values(self) -> List[str]:
+        vals: List[str] = []
+        for kname in ("youtube.key", "youtube_rtmps.key", "youtube_hls.key"):
+            kf = self.config_dir / kname
+            try:
+                if kf.is_symlink() or not kf.exists():
+                    continue
+                val = _read_text_nofollow(kf).strip()
+                if val and len(val) >= 8:
+                    vals.append(val)
+            except (OSError, ValueError):
+                continue
+        return vals
+
     def check_cmdline_key_hygiene(self) -> bool:
         """Verify our own process cmdline contains zero raw YouTube stream keys."""
         try:
             cmd = Path("/proc/self/cmdline").read_bytes().decode("utf-8", errors="ignore")
-            for kname in ("youtube.key", "youtube_rtmps.key", "youtube_hls.key"):
-                kf = self.config_dir / kname
-                if kf.exists():
-                    val = kf.read_text(encoding="utf-8").strip()
-                    if val and len(val) >= 8 and val in cmd:
-                        return False
+            for val in self._vault_key_values():
+                if val in cmd:
+                    return False
         except Exception:
             pass
+        return True
+
+    def check_env_key_hygiene(self) -> bool:
+        """Verify os.environ contains zero leaked BetterConnect/YouTube stream keys."""
+        for env_k, env_v in os.environ.items():
+            if env_k.upper() in STREAM_KEY_ENV_VARS and env_v.strip():
+                return False
+        vault_vals = self._vault_key_values()
+        if vault_vals:
+            for env_v in os.environ.values():
+                for val in vault_vals:
+                    if val in env_v:
+                        return False
         return True
 
     def reset_trip(self) -> None:
@@ -189,9 +301,10 @@ class PrivacyGuard:
         vault = key_vault_status(self.config_dir)
         hits = self.scan_own_processes()
         cmdline_clean = self.check_cmdline_key_hygiene()
+        env_clean = self.check_env_key_hygiene()
         banners = self._gsettings_get_banners()
         all_modes_ok = all(v["mode_ok"] for v in vault["keys"].values())
-        passed = bool(cmdline_clean and all_modes_ok and len(hits) == 0)
+        passed = bool(cmdline_clean and env_clean and all_modes_ok and len(hits) == 0)
         return {
             "passed": passed,
             "dnd_banners_hidden": (banners is False),
@@ -199,6 +312,7 @@ class PrivacyGuard:
             "key_vault_ready": vault["any_key_ready"],
             "key_permissions_0600_ok": all_modes_ok,
             "zero_argv_key_leak": cmdline_clean,
+            "zero_env_key_leak": env_clean,
             "sensitive_process_hits": hits,
             "guard_tripped": self.tripped,
             "last_trip_reason": self.last_trip_reason,
@@ -215,6 +329,7 @@ class PrivacyGuard:
             f"  GNOME DND:       {'BANNERS HIDDEN' if a['dnd_banners_hidden'] else 'BANNERS VISIBLE (AUTO-LOCK ON LIVE)'}",
             f"  KEY VAULT 0600:  {'OK' if a['key_permissions_0600_ok'] else 'FIX PERMS'} (KEY_READY={'YES' if a['key_vault_ready'] else 'NO'})",
             f"  ZERO ARGV LEAK:  {'VERIFIED' if a['zero_argv_key_leak'] else 'FAILED'}",
+            f"  ZERO ENV LEAK:   {'VERIFIED' if a['zero_env_key_leak'] else 'FAILED'}",
             f"  SENSITIVE HITS:  {len(a['sensitive_process_hits'])} ({', '.join(a['sensitive_process_hits'][:3]) if a['sensitive_process_hits'] else 'NONE'})",
         ]
         return "\r\n".join(lines) + "\r\n"

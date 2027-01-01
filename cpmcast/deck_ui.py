@@ -1,4 +1,4 @@
-"""BetterConnect v2.0 Native Desktop App (com.nuclide.betterconnect) powered by GTK3 + WebKit2GTK 4.1."""
+"""BetterConnect v2.2 Native Desktop App (com.nuclide.betterconnect) powered by GTK3 + WebKit2GTK 4.1."""
 
 from __future__ import annotations
 
@@ -44,6 +44,8 @@ class BetterConnectWindow(Gtk.ApplicationWindow):
             except Exception:
                 pass
 
+        self._shutdown_lock = threading.Lock()
+        self._closed = False
         self.ipc_sock = ipc_sock
         self.engine = BroadcastMediaEngine(
             config_dir=config_dir,
@@ -74,6 +76,7 @@ class BetterConnectWindow(Gtk.ApplicationWindow):
         self.add(self.webview)
 
         self.connect("key-press-event", self._on_key_press)
+        self.connect("delete-event", self._on_delete_event)
         self.connect("destroy", self._on_destroy)
 
     def _on_key_press(self, _w, ev: Gdk.EventKey) -> bool:
@@ -85,9 +88,34 @@ class BetterConnectWindow(Gtk.ApplicationWindow):
             return True
         return False
 
+    def shutdown_resources(self) -> None:
+        with self._shutdown_lock:
+            if self._closed:
+                return
+            self._closed = True
+        try:
+            if self.webview is not None:
+                self.webview.stop_loading()
+        except Exception:
+            pass
+        try:
+            self.server.stop()
+        except Exception:
+            pass
+        try:
+            self.engine.stop()
+        except Exception:
+            pass
+
+    def _on_delete_event(self, *_args) -> bool:
+        self.shutdown_resources()
+        return False
+
     def _on_destroy(self, *_args) -> None:
-        self.server.stop()
-        self.engine.stop()
+        self.shutdown_resources()
+        app = self.get_application()
+        if app is not None and getattr(app, "window", None) is self:
+            app.window = None
 
 
 class BetterConnectApplication(Gtk.Application):
@@ -112,6 +140,12 @@ class BetterConnectApplication(Gtk.Application):
             self.window.show_all()
         else:
             self.window.present()
+
+    def do_shutdown(self) -> None:
+        if self.window is not None:
+            self.window.shutdown_resources()
+            self.window = None
+        Gtk.Application.do_shutdown(self)
 
 
 def run_deck(config_dir: Path = CONFIG_DIR, ipc_sock: str = DEFAULT_IPC_SOCK) -> None:

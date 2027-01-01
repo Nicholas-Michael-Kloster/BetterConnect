@@ -28,7 +28,7 @@ static void print_json_escaped(const char *s) {
 }
 
 static void print_banner(void) {
-    printf("64K CP/M 2.2 BROADCAST OS  [CPM-CAST v1.0.0]\n");
+    printf("64K CP/M 2.2 BROADCAST OS  [CPM-CAST v2.2]\n");
     printf("Nuclide Research |||  Z80 CPU + BDOS 2.2 + BIOS 0x40..0x4F\n");
     printf("Type HELP for commands, DIR for Drive A: .COM binaries, EXIT to quit.\n\n");
 }
@@ -67,12 +67,15 @@ int main(int argc, char **argv) {
         int rc = cpm_exec_command_line(&cpu, &env, single_cmd, max_steps);
         if (json_mode) {
             printf("{\"rc\":%d,\"steps\":%llu,\"cycles\":%llu,\"status_bits\":%u,"
+                   "\"ext_status_bits\":%u,\"pip_state\":%u,"
                    "\"fps\":%u,\"kbps\":%u,\"dropped\":%u,\"transport_mode\":%u,"
                    "\"ipc_connected\":%s,\"output\":",
                    rc,
                    (unsigned long long)cpu.steps,
                    (unsigned long long)cpu.cycles,
                    (unsigned)env.status_bits,
+                   (unsigned)env.ext_status_bits,
+                   (unsigned)env.pip_state,
                    (unsigned)env.fps,
                    (unsigned)env.kbps,
                    (unsigned)env.dropped,

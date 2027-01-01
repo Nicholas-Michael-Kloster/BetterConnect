@@ -148,101 +148,14 @@ class WaylandScreenCastPortal:
             return GLib.Variant("s", val)
         raise TypeError(f"Unsupported portal option type: {type(val)}")
 
-    def pick_source(self, allow_monitor: bool = True, allow_window: bool = True, use_restore: bool = True) -> ScreenCastGrant:
-        """Open native GNOME Wayland picker for Window and/or Monitor ScreenCast."""
-        self.close()
-        session_tok = f"cpmcast_sess_{secrets.token_hex(6)}"
-        code, res = self._portal_request(
-            "CreateSession",
-            GLib.Variant("(a{sv})", ({"session_handle_token": GLib.Variant("s", session_tok)},)),
-        )
-        if code != 0 or "session_handle" not in res:
-            raise RuntimeError(f"Wayland ScreenCast CreateSession failed (code={code})")
-        session_handle = str(res["session_handle"])
-
-        types = (1 if allow_monitor else 0) | (2 if allow_window else 0)
-        if types == 0:
-            types = 2
-        sel_opts = {
-            "types": GLib.Variant("u", types),
-            "multiple": GLib.Variant("b", False),
-            "cursor_mode": GLib.Variant("u", 2),   # Embedded cursor
-            "persist_mode": GLib.Variant("u", 2),  # Persistent restore token
-        }
-        if use_restore:
-            prev_tok = load_portal_restore_token(self.config_dir)
-            if prev_tok:
-                sel_opts["restore_token"] = GLib.Variant("s", prev_tok)
-
-        code, _ = self._portal_request(
-            "SelectSources",
-            GLib.Variant("(oa{sv})", (session_handle, sel_opts)),
-        )
-        if code != 0:
-            raise RuntimeError(f"Wayland ScreenCast SelectSources cancelled/failed (code={code})")
-
-        code, start_res = self._portal_request(
-            "Start",
-            GLib.Variant("(osa{sv})", (session_handle, "", {})),
-            timeout_sec=120.0,
-        )
-        if code != 0:
-            raise RuntimeError(f"Wayland ScreenCast Start cancelled/failed (code={code})")
-
-        streams = start_res.get("streams") or []
-        if not streams:
-            raise RuntimeError("Wayland ScreenCast returned zero streams")
-        node_id, sprops = streams[0]
-        size = sprops.get("size") or (1920, 1080)
-        source_type = int(sprops.get("source_type", 2))
-        new_tok = str(start_res.get("restore_token", ""))
-        if new_tok:
-            save_portal_restore_token(new_tok, self.config_dir)
-
-        bus = self._get_bus()
-        fd_list = Gio.UnixFDList.new()
-        res_var, out_fds = bus.call_with_unix_fd_list_sync(
-            PORTAL_BUS,
-            PORTAL_PATH,
-            PORTAL_IFACE,
-            "OpenPipeWireRemote",
-            GLib.Variant("(oa{sv})", (session_handle, {})),
-            None,
-            Gio.DBusCallFlags.NONE,
-            10000,
-            fd_list,
-            None,
-        )
-        fd_idx = int(res_var.unpack()[0])
-        pw_fd = out_fds.steal_fds()[fd_idx]
-
-        self._grant = ScreenCastGrant(
-            pipewire_fd=pw_fd,
-            node_id=int(node_id),
-            width=int(size[0]),
-            height=int(size[1]),
-            source_type=source_type,
-            session_handle=session_handle,
-            restore_token=new_tok,
-        )
-        return self._grant
-
-    @property
-    def current_grant(self) -> Optional[ScreenCastGrant]:
-        return self._grant
-
-    def close(self) -> None:
-        if self._grant is None:
+    def _close_session_handle(self, session_handle: str) -> None:
+        if not session_handle:
             return
         try:
-            os.close(self._grant.pipewire_fd)
-        except OSError:
-            pass
-        try:
-            if self._bus is not None and self._grant.session_handle:
+            if self._bus is not None:
                 self._bus.call_sync(
                     PORTAL_BUS,
-                    self._grant.session_handle,
+                    session_handle,
                     "org.freedesktop.portal.Session",
                     "Close",
                     None,
@@ -253,4 +166,132 @@ class WaylandScreenCastPortal:
                 )
         except Exception:
             pass
-        self._grant = None
+
+    def close_grant(self, grant: Optional[ScreenCastGrant]) -> None:
+        if grant is None:
+            return
+        try:
+            os.close(grant.pipewire_fd)
+        except OSError:
+            pass
+        self._close_session_handle(grant.session_handle)
+        if self._grant is grant:
+            self._grant = None
+
+    def pick_source(
+        self,
+        allow_monitor: bool = True,
+        allow_window: bool = True,
+        use_restore: bool = True,
+        close_previous: bool = True,
+    ) -> ScreenCastGrant:
+        """Open native GNOME Wayland picker for Window and/or Monitor ScreenCast.
+
+        Preserves any active grant if the new portal request is cancelled or fails.
+        """
+        prev_grant = self._grant
+        session_tok = f"cpmcast_sess_{secrets.token_hex(6)}"
+        code, res = self._portal_request(
+            "CreateSession",
+            GLib.Variant("(a{sv})", ({"session_handle_token": GLib.Variant("s", session_tok)},)),
+        )
+        if code != 0 or "session_handle" not in res:
+            raise RuntimeError(f"Wayland ScreenCast CreateSession failed (code={code})")
+        session_handle = str(res["session_handle"])
+
+        try:
+            types = (1 if allow_monitor else 0) | (2 if allow_window else 0)
+            if types == 0:
+                types = 2
+            sel_opts = {
+                "types": GLib.Variant("u", types),
+                "multiple": GLib.Variant("b", False),
+                "cursor_mode": GLib.Variant("u", 2),   # Embedded cursor
+                "persist_mode": GLib.Variant("u", 2),  # Persistent restore token
+            }
+            if use_restore:
+                prev_tok = load_portal_restore_token(self.config_dir)
+                if prev_tok:
+                    sel_opts["restore_token"] = GLib.Variant("s", prev_tok)
+
+            code, _ = self._portal_request(
+                "SelectSources",
+                GLib.Variant("(oa{sv})", (session_handle, sel_opts)),
+            )
+            if code != 0:
+                raise RuntimeError(f"Wayland ScreenCast SelectSources cancelled/failed (code={code})")
+
+            code, start_res = self._portal_request(
+                "Start",
+                GLib.Variant("(osa{sv})", (session_handle, "", {})),
+                timeout_sec=120.0,
+            )
+            if code != 0:
+                raise RuntimeError(f"Wayland ScreenCast Start cancelled/failed (code={code})")
+
+            streams = start_res.get("streams") or []
+            if not streams:
+                raise RuntimeError("Wayland ScreenCast returned zero streams")
+            node_id, sprops = streams[0]
+            size = sprops.get("size") or (1920, 1080)
+            source_type = int(sprops.get("source_type", 2))
+            new_tok = str(start_res.get("restore_token", ""))
+            if new_tok:
+                save_portal_restore_token(new_tok, self.config_dir)
+
+            bus = self._get_bus()
+            fd_list = Gio.UnixFDList.new()
+            res_var, out_fds = bus.call_with_unix_fd_list_sync(
+                PORTAL_BUS,
+                PORTAL_PATH,
+                PORTAL_IFACE,
+                "OpenPipeWireRemote",
+                GLib.Variant("(oa{sv})", (session_handle, {})),
+                None,
+                Gio.DBusCallFlags.NONE,
+                10000,
+                fd_list,
+                None,
+            )
+            fd_idx = int(res_var.unpack()[0])
+            fds = list(out_fds.steal_fds()) if out_fds is not None else []
+            if fd_idx < 0 or fd_idx >= len(fds):
+                for extra_fd in fds:
+                    try:
+                        os.close(extra_fd)
+                    except OSError:
+                        pass
+                raise RuntimeError(
+                    f"Wayland ScreenCast OpenPipeWireRemote invalid fd index {fd_idx} (count={len(fds)})"
+                )
+            pw_fd = fds[fd_idx]
+            for i, extra_fd in enumerate(fds):
+                if i != fd_idx:
+                    try:
+                        os.close(extra_fd)
+                    except OSError:
+                        pass
+        except Exception:
+            self._close_session_handle(session_handle)
+            raise
+
+        new_grant = ScreenCastGrant(
+            pipewire_fd=pw_fd,
+            node_id=int(node_id),
+            width=int(size[0]),
+            height=int(size[1]),
+            source_type=source_type,
+            session_handle=session_handle,
+            restore_token=new_tok,
+        )
+        self._grant = new_grant
+        if close_previous and prev_grant is not None:
+            self.close_grant(prev_grant)
+        return new_grant
+
+    @property
+    def current_grant(self) -> Optional[ScreenCastGrant]:
+        return self._grant
+
+    def close(self) -> None:
+        self.close_grant(self._grant)

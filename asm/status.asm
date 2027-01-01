@@ -1,4 +1,4 @@
-; A:STATUS.COM - Reads live Z80 BIOS hardware ports 0x41..0x47 & formats telemetry
+; A:STATUS.COM - Reads live Z80 BIOS hardware ports 0x41..0x4C & formats telemetry
         ORG 0100H
 
 BDOS        EQU 0005H
@@ -13,6 +13,8 @@ PORT_DROP   EQU 45H
 PORT_XPORT  EQU 46H
 PORT_PEAK   EQU 47H
 PORT_RSP    EQU 48H
+PORT_EXT    EQU 4BH
+PORT_PIP    EQU 4CH
 CMD_SYNC    EQU 01H
 
 START:
@@ -142,6 +144,95 @@ T_PR:
         LD DE, L_CRLF
         CALL PRSTR
 
+        ; Extended Status Register (Port 0x4B)
+        IN A, (PORT_EXT)
+        LD B, A
+
+        LD DE, L_REC
+        CALL PRSTR
+        BIT 0, B
+        CALL PR_ONOFF
+
+        LD DE, L_DND
+        CALL PRSTR
+        BIT 1, B
+        CALL PR_ONOFF
+
+        LD DE, L_VAULT
+        CALL PRSTR
+        BIT 2, B
+        CALL PR_OKNO
+
+        LD DE, L_ENC
+        CALL PRSTR
+        BIT 3, B
+        JR Z, ENC_SW
+        LD DE, S_HW
+        JR ENC_PR
+ENC_SW:
+        LD DE, S_SW
+ENC_PR:
+        CALL PRSTR
+
+        LD DE, L_SCR
+        CALL PRSTR
+        BIT 4, B
+        CALL PR_ONOFF
+
+        ; PiP State Register (Port 0x4C)
+        IN A, (PORT_PIP)
+        LD B, A
+        LD DE, L_PIP
+        CALL PRSTR
+
+        LD A, B
+        AND 03H
+        CP 0
+        JR Z, PC_TL
+        CP 1
+        JR Z, PC_TR
+        CP 2
+        JR Z, PC_BL
+        LD DE, S_BR
+        JR PC_PR
+PC_TL:
+        LD DE, S_TL
+        JR PC_PR
+PC_TR:
+        LD DE, S_TR
+        JR PC_PR
+PC_BL:
+        LD DE, S_BL
+PC_PR:
+        CALL PRSTR
+
+        LD E, '/'
+        LD C, C_OUT
+        PUSH BC
+        CALL BDOS
+        POP BC
+
+        LD A, B
+        SRL A
+        SRL A
+        AND 03H
+        CP 0
+        JR Z, PS_SM
+        CP 1
+        JR Z, PS_MD
+        LD DE, S_LG
+        JR PS_PR
+PS_SM:
+        LD DE, S_SM
+        JR PS_PR
+PS_MD:
+        LD DE, S_MD
+PS_PR:
+        CALL PRSTR
+
+        LD DE, L_CRLF
+        CALL PRSTR
+
         ; Drain any extended BIOS status line
 DRAIN:
         IN A, (PORT_RSP)
@@ -226,7 +317,7 @@ PD_EMIT:
         POP HL
         RET
 
-HDR:      DB "[CPM-CAST BIOS 0x41..0x47 TELEMETRY]", 0DH, 0AH, "$"
+HDR:      DB "[CPM-CAST BIOS 0x41..0x4C TELEMETRY]", 0DH, 0AH, "$"
 L_STATE:  DB "STREAM: $"
 S_LIVE:   DB "LIVE  $"
 S_OFF:    DB "IDLE  $"
@@ -252,4 +343,19 @@ S_TNONE:  DB "IDLE$"
 S_TRTMPS: DB "RTMPS-DUAL$"
 S_THLS:   DB "HLS-PUT-DUAL$"
 S_TDUAL:  DB "HLS+RTMPS$"
+L_REC:    DB "REC: $"
+L_DND:    DB "DND: $"
+L_VAULT:  DB "VAULT: $"
+L_ENC:    DB "ENC: $"
+S_HW:     DB "HW  $"
+S_SW:     DB "SW  $"
+L_SCR:    DB "SCR: $"
+L_PIP:    DB "PIP: $"
+S_TL:     DB "TL$"
+S_TR:     DB "TR$"
+S_BL:     DB "BL$"
+S_BR:     DB "BR$"
+S_SM:     DB "SM$"
+S_MD:     DB "MD$"
+S_LG:     DB "LG$"
 L_CRLF:   DB 0DH, 0AH, "$"

@@ -28,6 +28,8 @@
 #define PORT_BC_RESP_BYTE  0x48u
 #define PORT_BC_ARG_BYTE   0x49u
 #define PORT_BC_LATCH_DMA  0x4Au
+#define PORT_BC_EXT_STATUS 0x4Bu
+#define PORT_BC_PIP_STATE  0x4Cu
 
 /* Status register bitmasks (Port 0x41) */
 #define BC_ST_LIVE         0x01u
@@ -39,31 +41,50 @@
 #define BC_ST_BACKUP_OK    0x40u
 #define BC_ST_GUARD_TRIP   0x80u
 
+/* Extended status register bitmasks (Port 0x4B) */
+#define BC_EXT_RECORDING       0x01u
+#define BC_EXT_DND_LOCKED      0x02u
+#define BC_EXT_VAULT_READY     0x04u
+#define BC_EXT_ENCODER_HW      0x08u
+#define BC_EXT_SCREEN_ATTACHED 0x10u
+
+/* PiP state register (Port 0x4C): bits0..1=corner (0=tl..3=br), bits2..3=size (0=sm..2=lg) */
+#define BC_PIP_CORNER_MASK     0x03u
+#define BC_PIP_SIZE_SHIFT      2u
+#define BC_PIP_SIZE_MASK       0x0Cu
+#define BC_PIP_DEFAULT_STATE   0x07u
+
 /* Broadcast BIOS commands written to Port 0x40 */
 enum bc_cmd_id {
-    BC_CMD_SYNC         = 0x01,
-    BC_CMD_LIVE_RTMPS   = 0x02,
-    BC_CMD_LIVE_HLS     = 0x03,
-    BC_CMD_LIVE_DUAL    = 0x04,
-    BC_CMD_STOP         = 0x05,
-    BC_CMD_SHIELD_ON    = 0x06,
-    BC_CMD_SHIELD_OFF   = 0x07,
-    BC_CMD_SHIELD_TOG   = 0x08,
-    BC_CMD_MIC_ON       = 0x09,
-    BC_CMD_MIC_OFF      = 0x0A,
-    BC_CMD_DESK_ON      = 0x0B,
-    BC_CMD_DESK_OFF     = 0x0C,
-    BC_CMD_CAM_ON       = 0x0D,
-    BC_CMD_CAM_OFF      = 0x0E,
-    BC_CMD_SILENT       = 0x0F,
-    BC_CMD_AUDIO_ALL    = 0x10,
-    BC_CMD_PICK_WINDOW  = 0x11,
-    BC_CMD_YT_FAILOVER  = 0x12,
-    BC_CMD_AUDIT        = 0x13,
-    BC_CMD_SET_OVERLAY  = 0x14,
-    BC_CMD_DIR_LIST     = 0x15,
-    BC_CMD_YT_STATUS    = 0x16,
-    BC_CMD_DISPATCH_ARG = 0x17
+    BC_CMD_SYNC           = 0x01,
+    BC_CMD_LIVE_RTMPS     = 0x02,
+    BC_CMD_LIVE_HLS       = 0x03,
+    BC_CMD_LIVE_DUAL      = 0x04,
+    BC_CMD_STOP           = 0x05,
+    BC_CMD_SHIELD_ON      = 0x06,
+    BC_CMD_SHIELD_OFF     = 0x07,
+    BC_CMD_SHIELD_TOG     = 0x08,
+    BC_CMD_MIC_ON         = 0x09,
+    BC_CMD_MIC_OFF        = 0x0A,
+    BC_CMD_DESK_ON        = 0x0B,
+    BC_CMD_DESK_OFF       = 0x0C,
+    BC_CMD_CAM_ON         = 0x0D,
+    BC_CMD_CAM_OFF        = 0x0E,
+    BC_CMD_SILENT         = 0x0F,
+    BC_CMD_AUDIO_ALL      = 0x10,
+    BC_CMD_PICK_WINDOW    = 0x11,
+    BC_CMD_YT_FAILOVER    = 0x12,
+    BC_CMD_AUDIT          = 0x13,
+    BC_CMD_SET_OVERLAY    = 0x14,
+    BC_CMD_DIR_LIST       = 0x15,
+    BC_CMD_YT_STATUS      = 0x16,
+    BC_CMD_DISPATCH_ARG   = 0x17,
+    BC_CMD_REC_START      = 0x18,
+    BC_CMD_REC_STOP       = 0x19,
+    BC_CMD_REC_STATUS     = 0x1A,
+    BC_CMD_PIP_LAYOUT     = 0x1B,
+    BC_CMD_PROBE          = 0x1C,
+    BC_CMD_RESTORE_WINDOW = 0x1D
 };
 
 #define CPM_RESP_MAX 8192u
@@ -78,6 +99,8 @@ typedef struct {
 
     /* Broadcast telemetry shadow registers (Halbwachs pre(state) snapshot) */
     uint8_t status_bits;
+    uint8_t ext_status_bits;
+    uint8_t pip_state;
     uint8_t fps;
     uint16_t kbps;
     uint8_t dropped;

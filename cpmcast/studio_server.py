@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import math
 import secrets
 import subprocess
 import threading
@@ -28,9 +29,38 @@ STRICT_CSP = (
     "script-src 'self'; "
     "font-src 'self'; "
     "connect-src 'self'; "
+    "form-action 'none'; "
+    "object-src 'none'; "
     "frame-ancestors 'none'; "
     "base-uri 'none'"
 )
+
+
+class _BadRequestError(ValueError):
+    """Raised when an HTTP JSON request violates framing or syntax limits."""
+
+
+def _parse_finite_float(val: Any, name: str) -> float:
+    if isinstance(val, bool):
+        raise ValueError(f"invalid_{name}")
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid_{name}") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"invalid_{name}")
+    return parsed
+
+
+def _parse_int(val: Any, name: str) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"invalid_{name}")
+    if isinstance(val, float) and (not math.isfinite(val) or not val.is_integer()):
+        raise ValueError(f"invalid_{name}")
+    try:
+        return int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid_{name}") from exc
 
 
 class BetterConnectStudioServer:
@@ -62,8 +92,27 @@ class BetterConnectStudioServer:
             def _send_security_headers(self) -> None:
                 self.send_header("Content-Security-Policy", STRICT_CSP)
                 self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Cross-Origin-Resource-Policy", "same-origin")
                 self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("Cache-Control", "no-store")
+                if self.close_connection:
+                    self.send_header("Connection", "close")
+
+            def _check_loopback_headers(self) -> bool:
+                host = (self.headers.get("Host") or "").strip().lower()
+                allowed_hosts = {f"127.0.0.1:{server_ref.port}", f"localhost:{server_ref.port}"}
+                if host not in allowed_hosts:
+                    self.close_connection = True
+                    self._send_json(403, {"error": "forbidden_host"})
+                    return False
+                origin = (self.headers.get("Origin") or "").strip().lower()
+                allowed_origins = {f"http://127.0.0.1:{server_ref.port}", f"http://localhost:{server_ref.port}"}
+                if origin and origin not in allowed_origins:
+                    self.close_connection = True
+                    self._send_json(403, {"error": "forbidden_origin"})
+                    return False
+                return True
 
             def _is_authorized(self, parsed: urllib.parse.ParseResult) -> bool:
                 hdr_tok = self.headers.get("X-BC-Token", "")
@@ -86,13 +135,33 @@ class BetterConnectStudioServer:
                 self._send_bytes(status, raw, "application/json; charset=utf-8")
 
             def _read_json(self) -> Dict[str, Any]:
-                n = int(self.headers.get("Content-Length", "0"))
-                if n <= 0 or n > 65536:
+                raw_cl = self.headers.get("Content-Length")
+                if raw_cl is None:
+                    return {}
+                try:
+                    n = int(raw_cl.strip())
+                except ValueError as exc:
+                    raise _BadRequestError("invalid_content_length") from exc
+                if n < 0:
+                    raise _BadRequestError("invalid_content_length")
+                if n > 65536:
+                    raise _BadRequestError("payload_too_large")
+                if n == 0:
                     return {}
                 raw = self.rfile.read(n)
-                return json.loads(raw.decode("utf-8", errors="ignore"))
+                if len(raw) != n:
+                    raise _BadRequestError("incomplete_body")
+                try:
+                    data = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise _BadRequestError("invalid_json") from exc
+                if not isinstance(data, dict):
+                    raise _BadRequestError("json_object_required")
+                return data
 
             def do_GET(self):  # noqa: N802
+                if not self._check_loopback_headers():
+                    return
                 parsed = urllib.parse.urlparse(self.path)
                 path = parsed.path
 
@@ -133,33 +202,58 @@ class BetterConnectStudioServer:
                 self._send_json(404, {"error": "not_found"})
 
             def do_POST(self):  # noqa: N802
+                if not self._check_loopback_headers():
+                    return
                 parsed = urllib.parse.urlparse(self.path)
                 if not self._is_authorized(parsed):
                     self._send_json(403, {"error": "unauthorized"})
                     return
 
                 path = parsed.path
-                body = self._read_json()
+                try:
+                    body = self._read_json()
+                except _BadRequestError as exc:
+                    self.close_connection = True
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
 
                 if path == "/api/cpm":
-                    cmdline = str(body.get("cmd", "")).strip()
-                    if not cmdline:
-                        self._send_json(400, {"error": "empty_command"})
+                    raw_cmd = body.get("cmd", "")
+                    if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+                        self._send_json(400, {"ok": False, "error": "empty_command"})
                         return
-                    res = exec_cpm_command(cmdline, ipc_sock=server_ref.ipc_sock)
+                    cmdline = raw_cmd.strip()
+                    try:
+                        res = exec_cpm_command(cmdline, ipc_sock=server_ref.ipc_sock)
+                    except subprocess.TimeoutExpired:
+                        self._send_json(408, {"ok": False, "error": "cpm_timeout"})
+                        return
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
+                    except OSError as exc:
+                        self._send_json(500, {"ok": False, "error": str(exc)})
+                        return
                     res["state"] = server_ref.build_state_payload()
                     self._send_json(200, res)
                     return
 
                 if path == "/api/key":
-                    raw_key = str(body.get("key", "")).strip()
+                    raw_key = body.get("key", "")
                     kind = str(body.get("kind", "default")).strip()
                     if kind not in ("default", "rtmps", "hls"):
                         kind = "default"
-                    if not raw_key:
-                        self._send_json(400, {"error": "empty_key"})
+                    if not isinstance(raw_key, str) or not raw_key:
+                        self._send_json(400, {"ok": False, "error": "empty_key"})
                         return
-                    save_stream_key(raw_key, kind=kind, config_dir=server_ref.config_dir)
+                    try:
+                        save_stream_key(raw_key, kind=kind, config_dir=server_ref.config_dir)
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
+                    except OSError as exc:
+                        self._send_json(500, {"ok": False, "error": str(exc)})
+                        return
                     self._send_json(
                         200,
                         {
@@ -171,13 +265,34 @@ class BetterConnectStudioServer:
                     return
 
                 if path == "/api/probe":
-                    res = server_ref.run_probe_sync()
+                    try:
+                        res = server_ref.run_probe_sync()
+                    except subprocess.TimeoutExpired:
+                        self._send_json(408, {"ok": False, "error": "probe_timeout"})
+                        return
+                    except (OSError, ValueError) as exc:
+                        self._send_json(500, {"ok": False, "error": str(exc)})
+                        return
                     self._send_json(200, {"ok": True, "preflight": res, "state": server_ref.build_state_payload()})
                     return
 
                 if path == "/api/studio":
-                    action = str(body.get("action", ""))
-                    msg = server_ref.handle_studio_action(action, body)
+                    raw_action = body.get("action", "")
+                    if not isinstance(raw_action, str) or not raw_action.strip():
+                        self._send_json(400, {"ok": False, "error": "invalid_action"})
+                        return
+                    action = raw_action.strip()
+                    try:
+                        msg = server_ref.handle_studio_action(action, body)
+                    except subprocess.TimeoutExpired:
+                        self._send_json(408, {"ok": False, "error": "studio_timeout"})
+                        return
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
+                    except OSError as exc:
+                        self._send_json(500, {"ok": False, "error": str(exc)})
+                        return
                     self._send_json(200, {"ok": True, "message": msg, "state": server_ref.build_state_payload()})
                     return
 
@@ -249,23 +364,59 @@ class BetterConnectStudioServer:
 
     def handle_studio_action(self, action: str, body: Dict[str, Any]) -> str:
         if action == "mic_gain":
-            return self.engine.set_mic_gain(float(body.get("value", 1.0)))
+            val = _parse_finite_float(body.get("value", 1.0), "mic_gain")
+            return self.engine.set_mic_gain(val)
         if action == "desk_gain":
-            return self.engine.set_desk_gain(float(body.get("value", 1.0)))
+            val = _parse_finite_float(body.get("value", 1.0), "desk_gain")
+            return self.engine.set_desk_gain(val)
         if action == "pip_layout":
-            return self.engine.set_pip_layout(
-                corner=body.get("corner"),
-                size_key=body.get("size"),
-            )
+            corner = body.get("corner")
+            size_key = body.get("size")
+            if corner is not None and not isinstance(corner, str):
+                raise ValueError("invalid_pip_corner")
+            if size_key is not None and not isinstance(size_key, str):
+                raise ValueError("invalid_pip_size")
+            return self.engine.set_pip_layout(corner=corner, size_key=size_key)
         if action == "bitrate":
-            return self.engine.set_bitrate_kbps(int(body.get("kbps", 6000)))
+            kbps = _parse_int(body.get("kbps", 6000), "bitrate")
+            return self.engine.set_bitrate_kbps(kbps)
         if action == "rec_toggle":
             return self.engine.stop_recording() if self.engine.recording else self.engine.start_recording()
         if action == "overlay_toggle":
             return self.engine.set_overlay_text("OFF" if self.engine.show_overlay else "ON")
         if action == "overlay_text":
-            return self.engine.set_overlay_text(str(body.get("text", "")))
-        return f"Unknown studio action: {action}"
+            raw_text = body.get("text", "")
+            if raw_text is None or not isinstance(raw_text, str):
+                raise ValueError("invalid_overlay_text")
+            return self.engine.set_overlay_text(raw_text)
+        if action == "restore_window":
+            if hasattr(self.engine, "restore_window_async"):
+                return str(self.engine.restore_window_async())
+            if hasattr(self.engine, "_dispatch_wayland_picker_async"):
+                return str(self.engine._dispatch_wayland_picker_async(use_restore=True))
+            if hasattr(self.engine, "attach_wayland_window"):
+                try:
+                    return str(self.engine.attach_wayland_window(use_restore=True))
+                except RuntimeError as exc:
+                    return f"WAYLAND RESTORE: {exc}"
+            raise ValueError("restore_window_unsupported")
+        if action == "scene":
+            raw_scene = body.get("scene", "")
+            if not isinstance(raw_scene, str):
+                raise ValueError("invalid_scene")
+            scene = raw_scene.strip().lower()
+            if scene not in ("standby", "screen_pip", "fullscreen", "shield"):
+                raise ValueError(f"Unsupported scene: {scene}")
+            if hasattr(self.engine, "set_scene"):
+                return str(self.engine.set_scene(scene))
+            if scene == "shield":
+                return str(self.engine.set_shield(True))
+            if getattr(self.engine, "shield", False):
+                self.engine.set_shield(False)
+            if scene == "screen_pip":
+                return str(self.engine.set_cam(True))
+            return str(self.engine.set_cam(False))
+        raise ValueError(f"Unknown studio action: {action}")
 
     def start(self, auto_probe: bool = True) -> None:
         self._stop_ev.clear()
@@ -277,7 +428,13 @@ class BetterConnectStudioServer:
     def stop(self) -> None:
         self._stop_ev.set()
         try:
-            self._httpd.shutdown()
+            if self._thread is not None and self._thread.is_alive():
+                self._httpd.shutdown()
+                self._thread.join(timeout=2.0)
+        except Exception:
+            pass
+        try:
             self._httpd.server_close()
         except Exception:
             pass
+        self._thread = None

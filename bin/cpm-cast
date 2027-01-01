@@ -15,6 +15,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
+from cpmcast import CONSTITUTIONAL_INVARIANTS, __version__  # noqa: E402
 from cpmcast.config import (  # noqa: E402
     CONFIG_DIR,
     DEFAULT_IPC_SOCK,
@@ -38,15 +39,18 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
 
     gi.require_version("Gst", "1.0")
     from gi.repository import Gst
+    from cpmcast.media_engine import detect_video_encoder
 
     Gst.init(None)
     coms = sorted(p.name for p in DISK_A_DIR.glob("*.COM")) if DISK_A_DIR.exists() else []
     needed_gst = [
         "pipewiresrc", "compositor", "gdkpixbufoverlay", "x264enc", "h264parse",
-        "audiomixer", "pulsesrc", "avenc_aac", "mpegtsmux", "flvmux", "rtmp2sink", "gtksink",
+        "audiomixer", "pulsesrc", "avenc_aac", "mpegtsmux", "flvmux", "rtmp2sink",
+        "appsink", "jpegenc",
     ]
     missing_gst = [e for e in needed_gst if Gst.ElementFactory.find(e) is None]
     cfg = load_config()
+    encoder_info = detect_video_encoder(cfg.encoder_preference)
     guard = PrivacyGuard()
     audit = guard.run_audit()
     preflight = run_youtube_preflight(timeout_sec=3.0)
@@ -55,11 +59,17 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         "app": "BetterConnect",
         "app_id": "com.nuclide.betterconnect",
         "brand": "Nuclide Research |||",
+        "version": __version__,
+        "cpm_cast": "2.2",
+        "constitutional_invariants": CONSTITUTIONAL_INVARIANTS,
         "kernel_binary_ready": KERNEL_BIN.exists(),
         "disk_a_com_count": len(coms),
         "disk_a_coms": coms,
         "gstreamer_version": Gst.version_string(),
         "missing_gst_elements": missing_gst,
+        "encoder_backend": encoder_info["encoder_backend"],
+        "encoder_hw": encoder_info["encoder_hw"],
+        "encoder_probe": encoder_info,
         "pipewire_mic_detected": cfg.mic_device,
         "pipewire_desktop_monitor_detected": cfg.desktop_monitor_device,
         "camera_device_present": os.path.exists(cfg.camera_device),
@@ -67,7 +77,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         "privacy_audit": audit,
     }
     print(json.dumps(report, indent=2))
-    return 0 if (KERNEL_BIN.exists() and len(coms) >= 11 and not missing_gst) else 1
+    return 0 if (KERNEL_BIN.exists() and len(coms) >= 14 and not missing_gst) else 1
 
 
 def cmd_key(args: argparse.Namespace) -> int:
@@ -137,19 +147,31 @@ def cmd_deck(args: argparse.Namespace) -> int:
 def main() -> int:
     p = argparse.ArgumentParser(
         prog=os.path.basename(sys.argv[0]) or "betterconnect",
-        description="BetterConnect (Nuclide Research |||): CP/M-80 Broadcast OS & Desktop App for YouTube Live",
+        description=(
+            f"BetterConnect {__version__} (CPM-CAST 2.2 | Nuclide Research |||): "
+            "CP/M-80 Broadcast OS & Desktop App for YouTube Live"
+        ),
+    )
+    p.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"BetterConnect {__version__} (CPM-CAST 2.2) [Nuclide Research |||]",
     )
     p.add_argument("--ipc", default=DEFAULT_IPC_SOCK, help="AF_UNIX BIOS IPC socket path")
     sub = p.add_subparsers(dest="action")
 
-    sub.add_parser("app", help="Launch BetterConnect native GTK3 desktop application")
+    sub.add_parser("app", help="Launch BetterConnect native GTK3 / WebKit2GTK Obsidian Studio application")
     sub.add_parser("deck", help="Alias for 'app': launch BetterConnect desktop application")
     sub.add_parser("probe", help="Test live TLS RTT to YouTube Primary + Backup RTMPS & HLS servers")
-    sub.add_parser("shell", help="Open interactive Z80 CP/M 2.2 A> terminal shell")
+    sub.add_parser("shell", help="Open interactive Z80 CP/M 2.2 A> terminal shell (14 Drive A: .COMs)")
     sub.add_parser("daemon", help="Run headless PipeWire/GStreamer/YouTube Media Engine daemon")
-    sub.add_parser("doctor", help="Verify C99 Z80 kernel, .COM binaries, GStreamer, PipeWire, YouTube probe, and Mono guard")
+    sub.add_parser(
+        "doctor",
+        help="Verify C99 Z80 kernel, >=14 .COM binaries, GStreamer (appsink/jpegenc), encoder probe, PipeWire, YouTube TLS, and Mono privacy guard",
+    )
 
-    p_exec = sub.add_parser("exec", help="Execute one CP/M .COM command (e.g. 'STATUS', 'SHIELD ON', 'LIVE RTMPS')")
+    p_exec = sub.add_parser("exec", help="Execute one CP/M .COM command (e.g. 'STATUS', 'REC ON', 'PIP TL LG', 'PROBE', 'SHIELD ON')")
     p_exec.add_argument("cpm_cmd", nargs="+", help="CP/M command and arguments")
     p_exec.add_argument("--json", action="store_true", help="Emit structured JSON telemetry")
 
