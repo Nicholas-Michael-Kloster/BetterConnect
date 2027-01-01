@@ -24,7 +24,7 @@ class BroadcastConfig:
     bitrate_kbps: int = 6000
     audio_bitrate_bps: int = 128000
     default_transport: str = "rtmps"  # "rtmps" | "hls" | "dual"
-    overlay_text: str = "Nuclide Research |||  CPM-CAST 2.2 LIVE"
+    overlay_text: str = "BetterConnect  |  Nuclide Research |||"
     show_overlay: bool = True
     mic_device: str = ""
     desktop_monitor_device: str = ""

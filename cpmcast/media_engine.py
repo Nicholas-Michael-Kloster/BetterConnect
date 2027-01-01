@@ -451,7 +451,7 @@ class BroadcastMediaEngine:
 
         ctx.set_font_size(max(11, int(cw * 0.021)))
         ctx.set_source_rgb(0.58, 0.64, 0.72)
-        sub = "Nuclide Research |||  CPM-CAST 2.2  |  VIDEO & AUDIO PROTECTED"
+        sub = "BetterConnect  |  Nuclide Research |||  VIDEO & AUDIO PROTECTED"
         ext2 = ctx.text_extents(sub)
         ctx.move_to((cw - ext2.width) / 2.0, ch * 0.66)
         ctx.show_text(sub)

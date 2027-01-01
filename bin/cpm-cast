@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CPM-CAST CLI: CP/M-80 Broadcast Operating System for YouTube Live (Nuclide Research |||)."""
+"""BetterConnect CLI (Nuclide Research |||) powered by CPM-CAST 2.2."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ import os
 import signal
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -24,7 +23,14 @@ from cpmcast.config import (  # noqa: E402
     save_stream_key,
 )
 from cpmcast.cpm_bridge import DISK_A_DIR, KERNEL_BIN, exec_cpm_command  # noqa: E402
+from cpmcast.preflight import run_youtube_preflight  # noqa: E402
 from cpmcast.privacy_guard import PrivacyGuard  # noqa: E402
+
+
+def cmd_probe(_args: argparse.Namespace) -> int:
+    res = run_youtube_preflight(timeout_sec=3.5)
+    print(json.dumps(res, indent=2))
+    return 0 if (res["rtmps_dual_ok"] or res["hls_dual_ok"]) else 1
 
 
 def cmd_doctor(_args: argparse.Namespace) -> int:
@@ -36,15 +42,18 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     Gst.init(None)
     coms = sorted(p.name for p in DISK_A_DIR.glob("*.COM")) if DISK_A_DIR.exists() else []
     needed_gst = [
-        "pipewiresrc", "compositor", "cairooverlay", "x264enc", "h264parse",
+        "pipewiresrc", "compositor", "gdkpixbufoverlay", "x264enc", "h264parse",
         "audiomixer", "pulsesrc", "avenc_aac", "mpegtsmux", "flvmux", "rtmp2sink", "gtksink",
     ]
     missing_gst = [e for e in needed_gst if Gst.ElementFactory.find(e) is None]
     cfg = load_config()
     guard = PrivacyGuard()
     audit = guard.run_audit()
+    preflight = run_youtube_preflight(timeout_sec=3.0)
 
     report = {
+        "app": "BetterConnect",
+        "app_id": "com.nuclide.betterconnect",
         "brand": "Nuclide Research |||",
         "kernel_binary_ready": KERNEL_BIN.exists(),
         "disk_a_com_count": len(coms),
@@ -54,6 +63,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         "pipewire_mic_detected": cfg.mic_device,
         "pipewire_desktop_monitor_detected": cfg.desktop_monitor_device,
         "camera_device_present": os.path.exists(cfg.camera_device),
+        "youtube_preflight": preflight,
         "privacy_audit": audit,
     }
     print(json.dumps(report, indent=2))
@@ -98,7 +108,7 @@ def cmd_daemon(args: argparse.Namespace) -> int:
 
     signal.signal(signal.SIGINT, handle_sig)
     signal.signal(signal.SIGTERM, handle_sig)
-    print(f"CPM-CAST headless Media Engine listening on BIOS IPC: {args.ipc}", flush=True)
+    print(f"BetterConnect headless Media Engine listening on BIOS IPC: {args.ipc}", flush=True)
     loop.run()
     return 0
 
@@ -126,16 +136,18 @@ def cmd_deck(args: argparse.Namespace) -> int:
 
 def main() -> int:
     p = argparse.ArgumentParser(
-        prog="cpm-cast",
-        description="CPM-CAST 2.2: CP/M-80 Broadcast Operating System for YouTube Live (Nuclide Research |||)",
+        prog=os.path.basename(sys.argv[0]) or "betterconnect",
+        description="BetterConnect (Nuclide Research |||): CP/M-80 Broadcast OS & Desktop App for YouTube Live",
     )
     p.add_argument("--ipc", default=DEFAULT_IPC_SOCK, help="AF_UNIX BIOS IPC socket path")
     sub = p.add_subparsers(dest="action")
 
-    sub.add_parser("deck", help="Launch native GTK3 GEM Broadcast Deck + live CP/M A> console")
+    sub.add_parser("app", help="Launch BetterConnect native GTK3 desktop application")
+    sub.add_parser("deck", help="Alias for 'app': launch BetterConnect desktop application")
+    sub.add_parser("probe", help="Test live TLS RTT to YouTube Primary + Backup RTMPS & HLS servers")
     sub.add_parser("shell", help="Open interactive Z80 CP/M 2.2 A> terminal shell")
     sub.add_parser("daemon", help="Run headless PipeWire/GStreamer/YouTube Media Engine daemon")
-    sub.add_parser("doctor", help="Verify C99 Z80 kernel, .COM binaries, GStreamer, PipeWire, and Mono guard")
+    sub.add_parser("doctor", help="Verify C99 Z80 kernel, .COM binaries, GStreamer, PipeWire, YouTube probe, and Mono guard")
 
     p_exec = sub.add_parser("exec", help="Execute one CP/M .COM command (e.g. 'STATUS', 'SHIELD ON', 'LIVE RTMPS')")
     p_exec.add_argument("cpm_cmd", nargs="+", help="CP/M command and arguments")
@@ -146,8 +158,10 @@ def main() -> int:
     p_key.add_argument("--kind", choices=["default", "rtmps", "hls"], default="default")
 
     args = p.parse_args()
-    if args.action is None or args.action == "deck":
+    if args.action is None or args.action in ("app", "deck"):
         return cmd_deck(args)
+    if args.action == "probe":
+        return cmd_probe(args)
     if args.action == "shell":
         return cmd_shell(args)
     if args.action == "daemon":

@@ -6,9 +6,12 @@ HDRS    := c_src/z80.h c_src/cpm_bios.h
 ASMS    := $(wildcard asm/*.asm)
 COMS    := $(patsubst asm/%.asm,disk_a/%.COM,$(ASMS))
 
-.PHONY: all clean test coms
+.PHONY: all clean test coms install
 
 all: $(BIN) coms
+
+install: all
+	bash ./install.sh
 
 $(BIN): $(SRCS) $(HDRS)
 	@mkdir -p bin

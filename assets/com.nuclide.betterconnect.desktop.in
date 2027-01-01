@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=BetterConnect
+GenericName=YouTube Live Broadcast App
+Comment=BetterConnect by Nuclide Research |||: Active-Active YouTube Live RTMPS/HLS broadcaster with CP/M 2.2 control kernel and 1-frame Privacy Shield
+Keywords=BetterConnect;YouTube;Live;Stream;Broadcast;CPM;Wayland;PipeWire;Nuclide;
+Exec=@BIN_DIR@/betterconnect app
+Icon=com.nuclide.betterconnect
+Terminal=false
+StartupNotify=true
+StartupWMClass=com.nuclide.betterconnect
+Categories=AudioVideo;Video;Recorder;
+Actions=Shell;Probe;
+
+[Desktop Action Shell]
+Name=Open CP/M 2.2 A> Shell
+Exec=@BIN_DIR@/betterconnect shell
+
+[Desktop Action Probe]
+Name=Test YouTube Connection
+Exec=@BIN_DIR@/betterconnect probe
