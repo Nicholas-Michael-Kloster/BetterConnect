@@ -16,8 +16,8 @@ MSG_HELP:
         DB "DIR                 List Drive A: Z80 .COM utilities", 0DH, 0AH
         DB "STATUS              Read BIOS ports 0x41..0x4C telemetry", 0DH, 0AH
         DB "WINDOW              Open Wayland ScreenCast Window Picker", 0DH, 0AH
-        DB "LIVE [HLS|RTMPS|DUAL] Start Public YouTube Live stream", 0DH, 0AH
-        DB "STOP                Stop YouTube stream & restore DND", 0DH, 0AH
+        DB "LIVE [UPLOAD|HLS|RTMPS|DUAL] Start Upload or YouTube Live", 0DH, 0AH
+        DB "STOP                Stop live stream & restore DND", 0DH, 0AH
         DB "REC [ON|OFF|STATUS] Local MPEG-TS broadcast recording", 0DH, 0AH
         DB "PIP [TL|TR|BL|BR] [S|M|L] Set camera PiP corner and size", 0DH, 0AH
         DB "PROBE               Run 4-POP YouTube TLS RTT preflight", 0DH, 0AH

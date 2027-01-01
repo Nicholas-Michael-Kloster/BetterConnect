@@ -5,7 +5,7 @@
 
   const params = new URLSearchParams(window.location.search);
   const TOKEN = params.get("t") || "";
-  let selectedProto = "rtmps";
+  let selectedProto = "upload";
   let lastState = null;
   let lastHistory = null;
   let toastTimer = null;
@@ -194,15 +194,140 @@
     plotSeries(history.kbps || [], targetMax, "#60A5FA", "rgba(96, 165, 250, 0.22)");
   }
 
+  function syncDestinationPanels() {
+    const isUpload = selectedProto === "upload";
+    const upPanel = $("upload-panel");
+    const ytPanel = $("youtube-panel");
+    if (upPanel) upPanel.classList.toggle("hidden", !isUpload);
+    if (ytPanel) ytPanel.classList.toggle("hidden", isUpload);
+    const btnLive = $("btn-go-live");
+    const liveNow = Boolean(lastState && lastState.engine && lastState.engine.live);
+    if (btnLive && !liveNow) {
+      btnLive.textContent = isUpload ? "Go Live · Upload" : "Go Live";
+    }
+    const rttTag = $("kpi-rtt-tag");
+    if (rttTag) {
+      rttTag.textContent = isUpload ? "UPLOAD RTT" : "YT RTT";
+    }
+  }
+
+  function applyUploadStatus(eng, vault, upProbe) {
+    const isUpload = selectedProto === "upload";
+    const keyReady = Boolean(vault && vault.upload_key_ready);
+    const probeOk = Boolean(upProbe && upProbe.ok);
+    const handle = (upProbe && upProbe.handle) || eng.upload_handle || "";
+    const displayName = (upProbe && upProbe.display_name) || eng.upload_display_name || "";
+
+    const acctEl = $("lbl-upload-account");
+    const rttEl = $("lbl-upload-rtt");
+    const barEl = $("bar-upload");
+    const watchEl = $("lbl-upload-watch");
+    const openBtn = $("btn-open-upload");
+
+    if (acctEl) {
+      if (handle) {
+        acctEl.textContent = displayName ? `${displayName} (@${handle})` : `@${handle}`;
+      } else if (keyReady) {
+        acctEl.textContent = "Upload Key Linked (0600)";
+      } else if (probeOk) {
+        acctEl.textContent = "Ready (Auto-links Upload account on Go Live)";
+      } else {
+        acctEl.textContent = "No Upload account linked";
+      }
+    }
+
+    if (rttEl) {
+      if (probeOk) {
+        rttEl.textContent = `${upProbe.rtt_ms} ms`;
+      } else if (upProbe) {
+        rttEl.textContent = "OFFLINE";
+      } else {
+        rttEl.textContent = "--";
+      }
+    }
+
+    if (barEl) {
+      if (probeOk) {
+        const pct = Math.max(20, Math.min(100, Math.round(100 - (upProbe.rtt_ms || 0) / 3.0)));
+        barEl.value = pct;
+      } else {
+        barEl.value = 0;
+      }
+    }
+
+    if (watchEl) {
+      if (eng.live && eng.transport_mode === "upload" && eng.upload_watch_url) {
+        watchEl.textContent = `ON AIR · ${eng.upload_watch_url}`;
+      } else if (eng.upload_archive_url) {
+        watchEl.textContent = `Last VOD Archive · ${eng.upload_archive_url}`;
+      } else if (probeOk) {
+        watchEl.textContent = `${upProbe.base_url} · Click Go Live to stream now`;
+      } else {
+        watchEl.textContent = eng.upload_base_url || "Start Upload server or link remote Upload URL";
+      }
+    }
+
+    if (openBtn) {
+      const isLiveUpload = Boolean(eng.live && eng.transport_mode === "upload");
+      openBtn.textContent = isLiveUpload ? "Watch Live" : "Open Upload";
+      openBtn.classList.toggle("is-live-chip", isLiveUpload);
+    }
+
+    const urlInput = $("input-upload-url");
+    if (urlInput && document.activeElement !== urlInput && eng.upload_base_url) {
+      urlInput.value = eng.upload_base_url;
+    }
+    const titleInput = $("input-upload-title");
+    if (titleInput && document.activeElement !== titleInput && eng.upload_stream_title) {
+      titleInput.value = eng.upload_stream_title;
+    }
+
+    if (isUpload) {
+      const pKey = $("pill-key");
+      const pYt = $("pill-yt");
+      if (pKey) {
+        if (handle) {
+          pKey.textContent = `2 · @${handle}`;
+          pKey.classList.add("ok");
+        } else if (keyReady) {
+          pKey.textContent = "2 · Upload Key OK";
+          pKey.classList.add("ok");
+        } else if (probeOk) {
+          pKey.textContent = "2 · Upload Auto-Link";
+          pKey.classList.add("ok");
+        } else {
+          pKey.textContent = "2 · Upload Account";
+          pKey.classList.remove("ok");
+        }
+      }
+      if (pYt) {
+        if (probeOk) {
+          pYt.textContent = `3 · Upload ${upProbe.rtt_ms}ms`;
+          pYt.classList.add("ok");
+        } else {
+          pYt.textContent = "3 · Upload Offline";
+          pYt.classList.remove("ok");
+        }
+      }
+      $("preflight-advice").textContent = probeOk
+        ? `Upload Live OK · ${upProbe.rtt_ms}ms`
+        : "Upload server offline (start upload-server)";
+      $("kpi-rtt").textContent = probeOk ? `${upProbe.rtt_ms}ms` : "OFF";
+      $("kpi-rtt-sub").textContent = handle ? `Upload @${handle}` : "Upload Direct Ingest";
+    }
+  }
+
   function applyPreflight(pf) {
     const pillYt = $("pill-yt");
     if (!pf) return;
     const ok = Boolean(pf.rtmps_dual_ok || pf.hls_dual_ok);
-    pillYt.textContent = ok ? `3 · YouTube ${pf.avg_rtt_ms}ms` : "3 · YouTube Offline";
-    pillYt.classList.toggle("ok", ok);
-    $("preflight-advice").textContent = pf.recommendation || "";
-    $("kpi-rtt").textContent = ok ? `${pf.avg_rtt_ms}ms` : "OFF";
-    $("kpi-rtt-sub").textContent = pf.all_ok ? "4/4 TLSv1.3 POPs OK" : "Check network";
+    if (selectedProto !== "upload") {
+      pillYt.textContent = ok ? `3 · YouTube ${pf.avg_rtt_ms}ms` : "3 · YouTube Offline";
+      pillYt.classList.toggle("ok", ok);
+      $("preflight-advice").textContent = pf.recommendation || "";
+      $("kpi-rtt").textContent = ok ? `${pf.avg_rtt_ms}ms` : "OFF";
+      $("kpi-rtt-sub").textContent = pf.all_ok ? "4/4 TLSv1.3 POPs OK" : "Check network";
+    }
 
     const map = {
       rtmps_primary: ["rtt-rp", "bar-rp"],
@@ -300,8 +425,10 @@
 
     const pKey = $("pill-key");
     const keyReady = Boolean(vault.any_key_ready);
-    pKey.textContent = keyReady ? "2 · Key 0600 OK" : "2 · Stream Key";
-    pKey.classList.toggle("ok", keyReady);
+    if (selectedProto !== "upload") {
+      pKey.textContent = keyReady ? "2 · Key 0600 OK" : "2 · Stream Key";
+      pKey.classList.toggle("ok", keyReady);
+    }
 
     // Header Live / Shield / REC pills
     const stPill = $("pill-state");
@@ -350,7 +477,7 @@
 
     // Primary Action Trio + Scene Presets
     const btnLive = $("btn-go-live");
-    btnLive.textContent = eng.live ? "Stop Live" : "Go Live";
+    btnLive.textContent = eng.live ? "Stop Live" : (selectedProto === "upload" ? "Go Live · Upload" : "Go Live");
     btnLive.classList.toggle("is-live", Boolean(eng.live));
 
     const btnSh = $("btn-shield");
@@ -378,10 +505,17 @@
       priBadge.classList.toggle("warn", Boolean(eng.live && !eng.primary_ok));
     }
     if (bakBadge) {
-      const bStatus = eng.backup_ok ? "OK" : (eng.live ? "DOWN" : "IDLE");
-      bakBadge.textContent = `BAK ${bStatus} · ${fmtBytes(eng.backup_bytes)}`;
-      bakBadge.classList.toggle("ok", Boolean(eng.backup_ok));
-      bakBadge.classList.toggle("warn", Boolean(eng.live && !eng.backup_ok));
+      if (eng.transport_mode === "upload" || (!eng.live && selectedProto === "upload")) {
+        const segs = Number(eng.segments_sent || 0);
+        bakBadge.textContent = `SEGS ${segs} · CMAF`;
+        bakBadge.classList.toggle("ok", Boolean(eng.live && segs > 0));
+        bakBadge.classList.remove("warn");
+      } else {
+        const bStatus = eng.backup_ok ? "OK" : (eng.live ? "DOWN" : "IDLE");
+        bakBadge.textContent = `BAK ${bStatus} · ${fmtBytes(eng.backup_bytes)}`;
+        bakBadge.classList.toggle("ok", Boolean(eng.backup_ok));
+        bakBadge.classList.toggle("warn", Boolean(eng.live && !eng.backup_ok));
+      }
     }
 
     // Recording button
@@ -442,6 +576,8 @@
     $("aud-argv").classList.toggle("ok", Boolean(audit.zero_argv_key_leak));
 
     if (data.preflight) applyPreflight(data.preflight);
+    applyUploadStatus(eng, vault, data.upload_probe);
+    syncDestinationPanels();
     if (eng.history) drawSparkline(eng.history);
   }
 
@@ -524,8 +660,123 @@
         document.querySelectorAll("#proto-choices .choice-pill").forEach((x) => {
           x.classList.toggle("active", x === b);
         });
+        syncDestinationPanels();
+        if (lastState) applyState(lastState);
       });
     });
+
+    // Upload Account Direct Controls
+    const btnUpModeKey = $("btn-upload-mode-key");
+    const btnUpModeReg = $("btn-upload-mode-reg");
+    const rowUpKey = $("upload-link-key-row");
+    const rowUpReg = $("upload-link-reg-row");
+    if (btnUpModeKey && btnUpModeReg && rowUpKey && rowUpReg) {
+      btnUpModeKey.addEventListener("click", () => {
+        btnUpModeKey.classList.add("active");
+        btnUpModeReg.classList.remove("active");
+        rowUpKey.classList.remove("hidden");
+        rowUpReg.classList.add("hidden");
+      });
+      btnUpModeReg.addEventListener("click", () => {
+        btnUpModeReg.classList.add("active");
+        btnUpModeKey.classList.remove("active");
+        rowUpReg.classList.remove("hidden");
+        rowUpKey.classList.add("hidden");
+      });
+    }
+
+    const btnProbeUpload = $("btn-probe-upload");
+    if (btnProbeUpload) {
+      btnProbeUpload.addEventListener("click", async () => {
+        showToast("Checking Upload server...");
+        try {
+          const res = await apiPost("/api/upload/probe", {});
+          if (res.state) applyState(res.state);
+          const up = res.upload_probe || {};
+          showToast(up.ok ? `Upload OK (${up.rtt_ms} ms)` : `Upload offline: ${up.error || "unreachable"}`);
+        } catch (err) {
+          showToast(`Upload probe error: ${err.message || err}`);
+        }
+      });
+    }
+
+    const btnOpenUpload = $("btn-open-upload");
+    if (btnOpenUpload) {
+      btnOpenUpload.addEventListener("click", async () => {
+        try {
+          const res = await apiPost("/api/open-upload", {});
+          showToast(res.message || "Opened Upload in browser");
+        } catch (err) {
+          showToast(`Browser launch error: ${err.message || err}`);
+        }
+      });
+    }
+
+    const btnSaveUploadCfg = $("btn-save-upload-cfg");
+    if (btnSaveUploadCfg) {
+      btnSaveUploadCfg.addEventListener("click", async () => {
+        try {
+          const res = await apiPost("/api/upload/config", {
+            base_url: ($("input-upload-url")?.value || "").trim() || undefined,
+            title: ($("input-upload-title")?.value || "").trim() || undefined,
+          });
+          if (res.state) applyState(res.state);
+          showToast(res.message || "Saved Upload stream settings");
+        } catch (err) {
+          showToast(`Upload config error: ${err.message || err}`);
+        }
+      });
+    }
+
+    const btnConnectUpload = $("btn-connect-upload");
+    if (btnConnectUpload) {
+      btnConnectUpload.addEventListener("click", async () => {
+        const keyInp = $("input-upload-key");
+        const keyVal = (keyInp?.value || "").trim();
+        if (!keyVal) {
+          showToast("Paste your Upload API key (upl_live_...) first");
+          return;
+        }
+        try {
+          const res = await apiPost("/api/upload/connect", {
+            api_key: keyVal,
+            base_url: ($("input-upload-url")?.value || "").trim() || undefined,
+            title: ($("input-upload-title")?.value || "").trim() || undefined,
+          });
+          if (keyInp) keyInp.value = "";
+          if (res.state) applyState(res.state);
+          showToast(res.message || "Linked Upload account (0600)");
+        } catch (err) {
+          showToast(`Upload link error: ${err.message || err}`);
+        }
+      });
+    }
+
+    const btnRegUpload = $("btn-register-upload");
+    if (btnRegUpload) {
+      btnRegUpload.addEventListener("click", async () => {
+        const handle = ($("input-upload-handle")?.value || "").trim();
+        const displayName = ($("input-upload-name")?.value || "").trim() || handle;
+        if (!handle) {
+          showToast("Enter a channel handle to create on Upload");
+          return;
+        }
+        try {
+          const res = await apiPost("/api/upload/register", {
+            handle,
+            display_name: displayName,
+            base_url: ($("input-upload-url")?.value || "").trim() || undefined,
+            title: ($("input-upload-title")?.value || "").trim() || undefined,
+          });
+          if ($("input-upload-handle")) $("input-upload-handle").value = "";
+          if ($("input-upload-name")) $("input-upload-name").value = "";
+          if (res.state) applyState(res.state);
+          showToast(res.message || "Created & linked Upload channel");
+        } catch (err) {
+          showToast(`Upload create error: ${err.message || err}`);
+        }
+      });
+    }
 
     document.querySelectorAll("#bitrate-choices .choice-pill").forEach((b) => {
       b.addEventListener("click", () => studioAction("bitrate", { kbps: Number(b.dataset.kbps) }));
@@ -625,8 +876,10 @@
 
   function boot() {
     initMonitorStream();
+    syncDestinationPanels();
     appendLog("BetterConnect 2.2 [Nuclide Research |||]\n");
     appendLog("ISO C99 Z80 CPU + CP/M 2.2 BDOS/BIOS (0x40..0x4C) ONLINE\n");
+    appendLog("Default Live Target: Upload Account Direct (A>LIVE UPLOAD)\n");
     appendLog("Press F12 anytime for instant 1-frame Privacy Shield.\n\n");
     bindEvents();
     pollLoop();

@@ -247,7 +247,7 @@ static void apply_telemetry_from_json(cpm_env_t *env, const char *json) {
     }
     if (json_get_int(json, "transport_code", &v)) {
         if (v < 0) v = 0;
-        if (v > 3) v = 3;
+        if (v > 4) v = 4;
         env->transport_mode = (uint8_t)v;
     }
     if (json_get_int(json, "audio_peak", &v)) {
@@ -392,6 +392,14 @@ static void handle_local_fallback(cpm_env_t *env, uint8_t cmd_id, const char *cm
             env->fps = 30;
             env->kbps = 6000;
             set_resp(env, "BIOS[SIM]: LIVE ARMED -> DUAL HLS+RTMPS ACTIVE-ACTIVE\r\n");
+            break;
+        case BC_CMD_LIVE_UPLOAD:
+            env->status_bits |= (BC_ST_LIVE | BC_ST_PRIMARY_OK);
+            env->status_bits &= (uint8_t)~BC_ST_BACKUP_OK;
+            env->transport_mode = 4;
+            env->fps = 30;
+            env->kbps = 6000;
+            set_resp(env, "BIOS[SIM]: LIVE ARMED -> UPLOAD ACCOUNT LIVE INGEST\r\n");
             break;
         case BC_CMD_STOP:
             env->status_bits &= (uint8_t)~(BC_ST_LIVE | BC_ST_PRIMARY_OK | BC_ST_BACKUP_OK);
@@ -558,6 +566,7 @@ static const char *cmd_id_to_name(uint8_t cmd_id) {
         case BC_CMD_PIP_LAYOUT: return "pip_layout";
         case BC_CMD_PROBE: return "probe";
         case BC_CMD_RESTORE_WINDOW: return "restore_window";
+        case BC_CMD_LIVE_UPLOAD: return "live_upload";
         default: return "unknown";
     }
 }

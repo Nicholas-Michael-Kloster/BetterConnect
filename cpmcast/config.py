@@ -24,7 +24,7 @@ class BroadcastConfig:
     fps: int = 30
     bitrate_kbps: int = 6000
     audio_bitrate_bps: int = 128000
-    default_transport: str = "rtmps"  # "rtmps" | "hls" | "dual"
+    default_transport: str = "upload"  # "upload" | "rtmps" | "hls" | "dual"
     encoder_preference: str = "auto"  # "auto" | "x264" | "vaapi"
     overlay_text: str = "BetterConnect  |  Nuclide Research |||"
     show_overlay: bool = True
@@ -34,6 +34,11 @@ class BroadcastConfig:
     backup_ingest_enabled: bool = True
     auto_dnd: bool = True
     auto_guard_shield: bool = True
+    upload_base_url: str = "http://127.0.0.1:8800"
+    upload_stream_title: str = "Live from BetterConnect"
+    upload_handle: str = ""
+    upload_display_name: str = ""
+    upload_auto_archive: bool = True
     sensitive_patterns: List[str] = field(default_factory=list)
 
 
@@ -189,6 +194,8 @@ def save_config(cfg: BroadcastConfig, config_dir: Path = CONFIG_DIR) -> Path:
 
 
 def _key_file(kind: str, config_dir: Path = CONFIG_DIR) -> Path:
+    if kind == "upload":
+        return config_dir / "upload.key"
     if kind == "hls":
         return config_dir / "youtube_hls.key"
     if kind == "rtmps":
@@ -228,7 +235,7 @@ def load_stream_key(kind: str = "default", config_dir: Path = CONFIG_DIR) -> Opt
 def key_vault_status(config_dir: Path = CONFIG_DIR) -> Dict[str, Any]:
     """Return safe redacted key-vault audit metadata (never exposes key text)."""
     out: Dict[str, Any] = {"config_dir": str(config_dir), "keys": {}}
-    for kind in ("default", "rtmps", "hls"):
+    for kind in ("default", "rtmps", "hls", "upload"):
         kf = _key_file(kind, config_dir)
         if kf.is_symlink():
             out["keys"][kind] = {
@@ -262,6 +269,7 @@ def key_vault_status(config_dir: Path = CONFIG_DIR) -> Dict[str, Any]:
                 }
         else:
             out["keys"][kind] = {"present": False, "mode": None, "mode_ok": True, "length": 0, "masked": ""}
+    out["upload_key_ready"] = bool(out["keys"]["upload"]["present"])
     out["any_key_ready"] = any(v["present"] for v in out["keys"].values())
     return out
 

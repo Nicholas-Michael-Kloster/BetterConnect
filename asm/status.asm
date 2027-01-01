@@ -129,6 +129,8 @@ G_P:
         JR Z, T_HLS
         CP 3
         JR Z, T_DUAL
+        CP 4
+        JR Z, T_UPL
         LD DE, S_TNONE
         JR T_PR
 T_RTMPS:
@@ -139,6 +141,9 @@ T_HLS:
         JR T_PR
 T_DUAL:
         LD DE, S_TDUAL
+        JR T_PR
+T_UPL:
+        LD DE, S_TUPL
 T_PR:
         CALL PRSTR
         LD DE, L_CRLF
@@ -343,6 +348,7 @@ S_TNONE:  DB "IDLE$"
 S_TRTMPS: DB "RTMPS-DUAL$"
 S_THLS:   DB "HLS-PUT-DUAL$"
 S_TDUAL:  DB "HLS+RTMPS$"
+S_TUPL:   DB "UPLOAD-LIVE$"
 L_REC:    DB "REC: $"
 L_DND:    DB "DND: $"
 L_VAULT:  DB "VAULT: $"

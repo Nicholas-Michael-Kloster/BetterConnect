@@ -12,10 +12,11 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from .config import CONFIG_DIR, key_vault_status, save_stream_key
+from .config import CONFIG_DIR, key_vault_status, load_stream_key, save_stream_key
 from .cpm_bridge import REPO_ROOT, exec_cpm_command
 from .media_engine import BroadcastMediaEngine
 from .preflight import run_youtube_preflight
+from .upload_transport import DEFAULT_UPLOAD_BASE_URL, normalize_upload_base_url, probe_upload_server
 
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -79,6 +80,8 @@ class BetterConnectStudioServer:
         self.token = secrets.token_urlsafe(24)
         self._preflight_lock = threading.Lock()
         self._preflight_cache: Optional[Dict[str, Any]] = None
+        self._upload_probe_lock = threading.Lock()
+        self._upload_probe_cache: Optional[Dict[str, Any]] = None
         self._stop_ev = threading.Event()
 
         server_ref = self
@@ -128,7 +131,10 @@ class BetterConnectStudioServer:
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
 
             def _send_json(self, status: int, obj: Dict[str, Any]) -> None:
                 raw = json.dumps(obj).encode("utf-8")
@@ -241,7 +247,7 @@ class BetterConnectStudioServer:
                 if path == "/api/key":
                     raw_key = body.get("key", "")
                     kind = str(body.get("kind", "default")).strip()
-                    if kind not in ("default", "rtmps", "hls"):
+                    if kind not in ("default", "rtmps", "hls", "upload"):
                         kind = "default"
                     if not isinstance(raw_key, str) or not raw_key:
                         self._send_json(400, {"ok": False, "error": "empty_key"})
@@ -254,14 +260,160 @@ class BetterConnectStudioServer:
                     except OSError as exc:
                         self._send_json(500, {"ok": False, "error": str(exc)})
                         return
+                    label = "Upload API key" if kind == "upload" else f"YouTube stream key ({kind})"
                     self._send_json(
                         200,
                         {
                             "ok": True,
-                            "message": f"Saved YouTube stream key ({kind}) with strict 0600 permissions.",
+                            "message": f"Saved {label} with strict 0600 permissions.",
                             "state": server_ref.build_state_payload(),
                         },
                     )
+                    return
+
+                if path == "/api/upload/connect":
+                    raw_key = body.get("api_key", "")
+                    raw_url = body.get("base_url")
+                    raw_title = body.get("title")
+                    if not isinstance(raw_key, str) or not raw_key.strip():
+                        self._send_json(400, {"ok": False, "error": "empty_upload_api_key"})
+                        return
+                    if raw_url is not None and not isinstance(raw_url, str):
+                        self._send_json(400, {"ok": False, "error": "invalid_upload_base_url"})
+                        return
+                    if raw_title is not None and not isinstance(raw_title, str):
+                        self._send_json(400, {"ok": False, "error": "invalid_upload_title"})
+                        return
+                    try:
+                        creator = server_ref.engine.connect_upload_account(
+                            api_key=raw_key.strip(),
+                            base_url=raw_url,
+                            title=raw_title,
+                        )
+                        server_ref.run_upload_probe_sync()
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
+                    except (OSError, RuntimeError) as exc:
+                        self._send_json(502, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "creator": creator,
+                            "message": f"Linked Upload account @{creator.get('handle', '')} (key stored 0600).",
+                            "state": server_ref.build_state_payload(),
+                        },
+                    )
+                    return
+
+                if path == "/api/upload/register":
+                    raw_handle = body.get("handle", "")
+                    raw_name = body.get("display_name", "")
+                    raw_url = body.get("base_url")
+                    raw_title = body.get("title")
+                    if not isinstance(raw_handle, str) or not raw_handle.strip():
+                        self._send_json(400, {"ok": False, "error": "empty_upload_handle"})
+                        return
+                    if not isinstance(raw_name, str) or not raw_name.strip():
+                        raw_name = raw_handle.strip()
+                    if raw_url is not None and not isinstance(raw_url, str):
+                        self._send_json(400, {"ok": False, "error": "invalid_upload_base_url"})
+                        return
+                    if raw_title is not None and not isinstance(raw_title, str):
+                        self._send_json(400, {"ok": False, "error": "invalid_upload_title"})
+                        return
+                    try:
+                        creator = server_ref.engine.register_upload_channel(
+                            handle=raw_handle.strip(),
+                            display_name=raw_name.strip(),
+                            base_url=raw_url,
+                            title=raw_title,
+                        )
+                        server_ref.run_upload_probe_sync()
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
+                    except (OSError, RuntimeError) as exc:
+                        self._send_json(502, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "creator": creator,
+                            "message": f"Created & linked Upload channel @{creator.get('handle', '')} (key stored 0600).",
+                            "state": server_ref.build_state_payload(),
+                        },
+                    )
+                    return
+
+                if path == "/api/upload/config":
+                    raw_url = body.get("base_url")
+                    raw_title = body.get("title")
+                    raw_arch = body.get("auto_archive")
+                    if raw_url is not None and not isinstance(raw_url, str):
+                        self._send_json(400, {"ok": False, "error": "invalid_upload_base_url"})
+                        return
+                    if raw_title is not None and not isinstance(raw_title, str):
+                        self._send_json(400, {"ok": False, "error": "invalid_upload_title"})
+                        return
+                    if raw_arch is not None and not isinstance(raw_arch, bool):
+                        self._send_json(400, {"ok": False, "error": "invalid_auto_archive"})
+                        return
+                    try:
+                        msg = server_ref.engine.configure_upload(
+                            base_url=raw_url,
+                            title=raw_title,
+                            auto_archive=raw_arch,
+                        )
+                        if raw_url is not None:
+                            server_ref.run_upload_probe_sync()
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
+                    except OSError as exc:
+                        self._send_json(500, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(
+                        200,
+                        {"ok": True, "message": msg.strip(), "state": server_ref.build_state_payload()},
+                    )
+                    return
+
+                if path == "/api/upload/probe":
+                    res = server_ref.run_upload_probe_sync()
+                    self._send_json(
+                        200,
+                        {"ok": True, "upload_probe": res, "state": server_ref.build_state_payload()},
+                    )
+                    return
+
+                if path == "/api/open-upload":
+                    snap = server_ref.engine.snapshot()
+                    base_u = DEFAULT_UPLOAD_BASE_URL
+                    try:
+                        base_u = normalize_upload_base_url(str(snap.get("upload_base_url") or DEFAULT_UPLOAD_BASE_URL))
+                    except ValueError:
+                        base_u = DEFAULT_UPLOAD_BASE_URL
+                    target = str(snap.get("upload_watch_url") or "")
+                    if not target or not snap.get("live"):
+                        if snap.get("upload_archive_url"):
+                            target = str(snap["upload_archive_url"])
+                        elif snap.get("upload_handle"):
+                            target = f"{base_u}/channel/{snap['upload_handle']}"
+                        else:
+                            target = f"{base_u}/"
+                    try:
+                        subprocess.Popen(
+                            ["xdg-open", target],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        self._send_json(200, {"ok": True, "url": target, "message": f"Opened Upload: {target}"})
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "message": str(exc)})
                     return
 
                 if path == "/api/probe":
@@ -349,17 +501,38 @@ class BetterConnectStudioServer:
             self._preflight_cache = res
         return res
 
+    def run_upload_probe_sync(self) -> Dict[str, Any]:
+        base_url = DEFAULT_UPLOAD_BASE_URL
+        try:
+            cfg = getattr(self.engine, "cfg", None)
+            if cfg is not None and getattr(cfg, "upload_base_url", ""):
+                base_url = str(cfg.upload_base_url)
+        except Exception:
+            pass
+        api_key = None
+        try:
+            api_key = load_stream_key("upload", self.config_dir)
+        except (ValueError, OSError):
+            api_key = None
+        res = probe_upload_server(base_url=base_url, api_key=api_key, timeout_sec=2.5)
+        with self._upload_probe_lock:
+            self._upload_probe_cache = res
+        return res
+
     def build_state_payload(self) -> Dict[str, Any]:
         snap = self.engine.snapshot()
         vault = key_vault_status(self.config_dir)
         audit = self.engine.guard.run_audit()
         with self._preflight_lock:
             pf = self._preflight_cache
+        with self._upload_probe_lock:
+            up = self._upload_probe_cache
         return {
             "engine": snap,
             "vault": vault,
             "audit": audit,
             "preflight": pf,
+            "upload_probe": up,
         }
 
     def handle_studio_action(self, action: str, body: Dict[str, Any]) -> str:
@@ -424,6 +597,7 @@ class BetterConnectStudioServer:
         self._thread.start()
         if auto_probe:
             threading.Thread(target=self.run_probe_sync, name="bc-auto-probe", daemon=True).start()
+            threading.Thread(target=self.run_upload_probe_sync, name="bc-upload-probe", daemon=True).start()
 
     def stop(self) -> None:
         self._stop_ev.set()

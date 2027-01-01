@@ -84,7 +84,8 @@ enum bc_cmd_id {
     BC_CMD_REC_STATUS     = 0x1A,
     BC_CMD_PIP_LAYOUT     = 0x1B,
     BC_CMD_PROBE          = 0x1C,
-    BC_CMD_RESTORE_WINDOW = 0x1D
+    BC_CMD_RESTORE_WINDOW = 0x1D,
+    BC_CMD_LIVE_UPLOAD    = 0x1E
 };
 
 #define CPM_RESP_MAX 8192u
@@ -104,7 +105,7 @@ typedef struct {
     uint8_t fps;
     uint16_t kbps;
     uint8_t dropped;
-    uint8_t transport_mode; /* 0=OFFLINE, 1=RTMPS, 2=HLS, 3=DUAL */
+    uint8_t transport_mode; /* 0=OFFLINE, 1=RTMPS, 2=HLS, 3=DUAL, 4=UPLOAD */
     uint8_t audio_peak;
     bool ipc_connected;
 

@@ -2,7 +2,7 @@
 
 **Nuclide Research |||**
 
-**BetterConnect 2.2** is a native Linux desktop broadcast workbench (`GTK3 + WebKit2GTK 4.1` Obsidian Optical Studio) backed by a deterministic 64K ISO C99 Z80 CP/M 2.2 control kernel (`CPM-CAST 2.2`). Every UI control and terminal command dispatches an assembled `0x0100` Drive `A:` `.COM` binary over `AF_UNIX` NDJSON BIOS IPC ports (`0x40..0x4C`) to drive a continuous-clock `1080p30` Wayland/PipeWire compositor, active-active Primary + Backup YouTube RTMPS and pure-RAM HLS HTTPS PUT transports, zero-extra-CPU local `.ts` recording, and a 1-frame `F12` Privacy Shield.
+**BetterConnect 2.2** is a native Linux desktop broadcast workbench (`GTK3 + WebKit2GTK 4.1` Obsidian Optical Studio) backed by a deterministic 64K ISO C99 Z80 CP/M 2.2 control kernel (`CPM-CAST 2.2`). Every UI control and terminal command dispatches an assembled `0x0100` Drive `A:` `.COM` binary over `AF_UNIX` NDJSON BIOS IPC ports (`0x40..0x4C`) to drive a continuous-clock `1080p30` Wayland/PipeWire compositor, immediate one-click live streaming directly to your **Upload** account (CMAF fMP4 HLS + automatic VOD archiving), active-active Primary + Backup YouTube RTMPS and pure-RAM HLS HTTPS PUT transports, zero-extra-CPU local `.ts` recording, and a 1-frame `F12` Privacy Shield.
 
 ## 1. Systems Architecture & Reliability Guarantees
 
@@ -12,6 +12,7 @@ Single-socket desktop broadcasters commonly fail live technical streams in three
 3. Password managers, `.env` files, or desktop notification banners appear on air when no runtime isolation boundary is enforced.
 
 **BetterConnect 2.2** addresses all three at the systems level:
+- **One-Click Direct Live Streaming to Upload (`Go Live · Upload` / `A:LIVE.COM`):** Selecting **Go Live** dispatches `LIVE UPLOAD` (`BC_CMD_LIVE_UPLOAD = 0x1E`, port `0x46` mode `4`) to start an authenticated broadcast on your linked Upload account (`POST /api/v1/live/start` -> IDR-aligned 2.0s `PUT /api/v1/live/{id}/segment` -> `POST /api/v1/live/{id}/end`). Link an existing Upload API key (`0600` `upload.key`), create a channel in the Connect tab, or auto-link a local loopback Upload channel on first click; completed live broadcasts archive automatically to permanent VOD with SHA-384 provenance receipts.
 - **Deterministic Synchronous Control Kernel (Z80 CP/M 2.2):** Every command executes a real assembled Z80 `.COM` binary inside a loop-bounded ISO C99 Z80 emulator (`c_src/z80.c`, `c_src/cpm_bios.c`, `c_src/cpm_main.c`) with a hard instruction-step watchdog and key-aware JSON telemetry projection (`pre(state)` snapshot registers).
 - **4-Endpoint YouTube TLS Preflight (`Test RTT` / `betterconnect probe` / `A:PROBE.COM`):** Probes `a.rtmps.youtube.com`, `b.rtmps.youtube.com`, `a.upload.youtube.com`, and `b.upload.youtube.com` concurrently over TLS 1.2/1.3, reporting separated TCP + TLS RTT, active cipher suite, and bitrate/protocol guidance.
 - **Active-Active Dual-Path Ingest & Late-Start Header Replay:** A single closed-GOP CBR encode pass (`1080p30`, exact `2.00s` IDR keyframes, AAC-LC `48 kHz` `128 kbps`) feeds Primary + Backup endpoints concurrently over isolated auto-reconnecting **RTMPS** (`a.rtmps.youtube.com` + `b.rtmps.youtube.com?backup=1`) or pure-RAM IDR-aligned **HLS HTTPS PUT** (`copy=0` + `copy=1`). Cached FLV sequence headers (`FLV` + `onMetaData` + AVC/AAC tags) replay automatically on late RTMPS start without dropping initial frames, and telemetry tracks active Primary/Backup throughput and grounded RTMPS connect latency without dropping reported `kbps` to zero during failover.
@@ -61,8 +62,10 @@ Launch **BetterConnect 2.2** from the desktop launcher or terminal:
 ```bash
 betterconnect              # Open BetterConnect 2.2 native desktop workbench
 betterconnect --version    # Print BetterConnect 2.2.0 (CPM-CAST 2.2) [Nuclide Research |||]
+betterconnect upload status  # Verify Upload server reachability & linked account
+betterconnect upload connect # Link an existing Upload API key (0600, O_NOFOLLOW)
 betterconnect probe        # Measure live TCP/TLS RTT & cipher across 4 YouTube POPs
-betterconnect key set      # Save YouTube Stream Key securely (0600, O_NOFOLLOW)
+betterconnect key set      # Save Upload or YouTube stream key securely (0600, O_NOFOLLOW)
 betterconnect doctor       # Verify kernel, 14 .COMs, GStreamer, encoder, PipeWire, TLS & Mono audit
 betterconnect shell        # Open interactive Z80 CP/M 2.2 A> broadcast console
 betterconnect exec STATUS  # Run one Drive A: .COM binary against the live media engine
@@ -77,7 +80,7 @@ betterconnect exec STATUS  # Run one Drive A: .COM binary against the live media
 | `DIR` | `A:DIR.COM` | List all 14 assembled Drive `A:` `.COM` binaries |
 | `STATUS` | `A:STATUS.COM` | Read BIOS ports `0x41..0x4C` (`STATUS`, `EXT_STATUS`, `PIP_STATE`) and format telemetry in Z80 code |
 | `WINDOW` | `A:WINDOW.COM` | Trigger non-blocking Wayland `xdg-desktop-portal` ScreenCast picker (`PersistMode=2`) |
-| `LIVE [RTMPS\|HLS\|DUAL]` | `A:LIVE.COM` | Lock GNOME DND and start dual-path YouTube Live broadcast |
+| `LIVE [UPLOAD\|RTMPS\|HLS\|DUAL]` | `A:LIVE.COM` | Lock GNOME DND and start Upload Live (default) or dual-path YouTube Live broadcast |
 | `STOP` | `A:STOP.COM` | Flush `#EXT-X-ENDLIST` / RTMPS EOS, stop broadcast, and restore GNOME DND |
 | `REC [ON\|OFF\|STATUS]` | `A:REC.COM` | Start, stop, or inspect zero-reencode local `.ts` broadcast recording (`0x18..0x1A`) |
 | `PIP [TL\|TR\|BL\|BR] [S\|M\|L]` | `A:PIP.COM` | Configure webcam PiP corner and size (`0x1B`), or read latched port `0x4C` state |

@@ -21,8 +21,8 @@
 
       <nav class="ready-strip" aria-label="Broadcast readiness">
         <span id="pill-source" class="ready-pill">1 &middot; Pick Source</span>
-        <span id="pill-key" class="ready-pill">2 &middot; Stream Key</span>
-        <span id="pill-yt" class="ready-pill">3 &middot; YouTube TLS</span>
+        <span id="pill-key" class="ready-pill">2 &middot; Upload Account</span>
+        <span id="pill-yt" class="ready-pill">3 &middot; Upload Live</span>
       </nav>
 
       <div class="header-status">
@@ -99,9 +99,9 @@
             <div class="scale-pill ok">
               <div class="scale-pill-top">
                 <span class="scale-pill-val" id="kpi-rtt">--</span>
-                <span class="scale-pill-tag">YT RTT</span>
+                <span class="scale-pill-tag" id="kpi-rtt-tag">UPLOAD RTT</span>
               </div>
-              <span class="scale-pill-desc" id="kpi-rtt-sub">Primary + Backup</span>
+              <span class="scale-pill-desc" id="kpi-rtt-sub">Upload Direct Ingest</span>
             </div>
             <div class="scale-pill pink">
               <div class="scale-pill-top">
@@ -127,7 +127,7 @@
       <aside class="rail-col" aria-label="Broadcast controls">
         <div class="card action-hero-card">
           <div class="action-trio">
-            <button id="btn-go-live" class="btn-pill btn-primary" type="button">Go Live</button>
+            <button id="btn-go-live" class="btn-pill btn-primary" type="button">Go Live &middot; Upload</button>
             <button id="btn-shield" class="btn-pill btn-pink" type="button">Shield &middot; F12</button>
             <button id="btn-pick-window" class="btn-pill btn-ghost" type="button">Pick Window</button>
             <button id="btn-restore-window" class="btn-pill btn-ghost" type="button" title="Restore previous Wayland portal capture token">Restore Source</button>
@@ -151,11 +151,16 @@
 
         <!-- TAB 1: CONNECT -->
         <section id="tab-connect" class="card panel-body" role="tabpanel">
-          <div class="section-head">
-            <h3 class="section-title">YouTube Dual-Path Ingest</h3>
-            <div class="mini-actions">
-              <button id="btn-probe" class="chip-btn" type="button">Test RTT</button>
-              <button id="btn-open-yt" class="chip-btn" type="button">YouTube Studio</button>
+          <div class="field-group">
+            <div class="field-row-head">
+              <span class="field-label">Broadcast Destination</span>
+              <span class="field-hint" id="preflight-advice">Upload Live Ready</span>
+            </div>
+            <div class="pill-choice-row proto-choice-row" id="proto-choices">
+              <button class="choice-pill active" data-proto="upload" type="button">Upload Live</button>
+              <button class="choice-pill" data-proto="rtmps" type="button">YT RTMPS</button>
+              <button class="choice-pill" data-proto="hls" type="button">YT HLS</button>
+              <button class="choice-pill" data-proto="dual" type="button">YT Dual</button>
             </div>
           </div>
 
@@ -165,38 +170,105 @@
             <span class="tx-badge" id="badge-backup-tx">BAK 0 KB</span>
           </div>
 
-          <div class="pop-grid">
-            <div class="pop-tile" id="pop-rtmps-pri">
-              <div class="pop-top"><span class="pop-name">RTMPS Primary</span><span class="pop-rtt" id="rtt-rp">--</span></div>
-              <progress class="pop-progress" id="bar-rp" max="100" value="0" aria-label="RTMPS Primary latency quality"></progress>
-              <span class="pop-host">a.rtmps.youtube.com</span>
+          <!-- UPLOAD ACCOUNT LIVE PANEL (Default) -->
+          <div id="upload-panel" class="dest-panel">
+            <div class="section-head">
+              <h3 class="section-title">Upload Account Live</h3>
+              <div class="mini-actions">
+                <button id="btn-probe-upload" class="chip-btn" type="button">Check Server</button>
+                <button id="btn-open-upload" class="chip-btn" type="button">Open Upload</button>
+              </div>
             </div>
-            <div class="pop-tile" id="pop-rtmps-bak">
-              <div class="pop-top"><span class="pop-name">RTMPS Backup</span><span class="pop-rtt" id="rtt-rb">--</span></div>
-              <progress class="pop-progress" id="bar-rb" max="100" value="0" aria-label="RTMPS Backup latency quality"></progress>
-              <span class="pop-host">b.rtmps.youtube.com</span>
+
+            <div class="upload-status-card" id="upload-status-card">
+              <div class="upload-status-row">
+                <span class="upload-acct-name" id="lbl-upload-account">Checking Upload account...</span>
+                <span class="mono-tag" id="lbl-upload-rtt">--</span>
+              </div>
+              <progress class="pop-progress" id="bar-upload" max="100" value="0" aria-label="Upload ingest connection quality"></progress>
+              <span class="pop-host" id="lbl-upload-watch">Click Go Live to stream directly on Upload</span>
             </div>
-            <div class="pop-tile" id="pop-hls-pri">
-              <div class="pop-top"><span class="pop-name">HLS Primary</span><span class="pop-rtt" id="rtt-hp">--</span></div>
-              <progress class="pop-progress" id="bar-hp" max="100" value="0" aria-label="HLS Primary latency quality"></progress>
-              <span class="pop-host">a.upload.youtube.com &middot; copy=0</span>
+
+            <div class="field-group">
+              <div class="field-row-head">
+                <span class="field-label">Live Stream Title</span>
+                <span class="field-hint">Auto-archives to VOD on stop</span>
+              </div>
+              <div class="input-action-row">
+                <input id="input-upload-title" class="studio-input" type="text" maxlength="160" placeholder="Live from BetterConnect" aria-label="Upload live stream title">
+                <button id="btn-save-upload-cfg" class="btn-pill btn-subtle-sm" type="button">Save</button>
+              </div>
             </div>
-            <div class="pop-tile" id="pop-hls-bak">
-              <div class="pop-top"><span class="pop-name">HLS Backup</span><span class="pop-rtt" id="rtt-hb">--</span></div>
-              <progress class="pop-progress" id="bar-hb" max="100" value="0" aria-label="HLS Backup latency quality"></progress>
-              <span class="pop-host">b.upload.youtube.com &middot; copy=1</span>
+
+            <div class="field-group">
+              <div class="field-row-head">
+                <span class="field-label">Link Your Upload Account (0600)</span>
+                <div class="mini-actions">
+                  <button id="btn-upload-mode-key" class="chip-btn active" type="button">API Key</button>
+                  <button id="btn-upload-mode-reg" class="chip-btn" type="button">New Channel</button>
+                </div>
+              </div>
+              <input id="input-upload-url" class="studio-input mono-input" type="text" placeholder="Upload server address (e.g. 127.0.0.1:8800)" aria-label="Upload server URL">
+              <div id="upload-link-key-row" class="input-action-row">
+                <input id="input-upload-key" class="studio-input" type="password" autocomplete="off" placeholder="Paste Upload API Key (upl_live_...)" aria-label="Upload API Key">
+                <button id="btn-connect-upload" class="btn-pill btn-subtle-sm" type="button">Link 0600</button>
+              </div>
+              <div id="upload-link-reg-row" class="input-action-row hidden">
+                <input id="input-upload-handle" class="studio-input mono-input" type="text" maxlength="32" placeholder="@handle" aria-label="New Upload channel handle">
+                <input id="input-upload-name" class="studio-input" type="text" maxlength="80" placeholder="Display Name" aria-label="New Upload display name">
+                <button id="btn-register-upload" class="btn-pill btn-subtle-sm" type="button">Create</button>
+              </div>
             </div>
           </div>
 
-          <div class="field-group">
-            <div class="field-row-head">
-              <span class="field-label">Transport Protocol</span>
-              <span class="field-hint" id="preflight-advice">Probing YouTube POPs...</span>
+          <!-- YOUTUBE DUAL-PATH PANEL -->
+          <div id="youtube-panel" class="dest-panel hidden">
+            <div class="section-head">
+              <h3 class="section-title">YouTube Dual-Path Ingest</h3>
+              <div class="mini-actions">
+                <button id="btn-probe" class="chip-btn" type="button">Test RTT</button>
+                <button id="btn-open-yt" class="chip-btn" type="button">YouTube Studio</button>
+              </div>
             </div>
-            <div class="pill-choice-row" id="proto-choices">
-              <button class="choice-pill active" data-proto="rtmps" type="button">RTMPS Dual</button>
-              <button class="choice-pill" data-proto="hls" type="button">HLS PUT Dual</button>
-              <button class="choice-pill" data-proto="dual" type="button">Hybrid Dual</button>
+
+            <div class="pop-grid">
+              <div class="pop-tile" id="pop-rtmps-pri">
+                <div class="pop-top"><span class="pop-name">RTMPS Primary</span><span class="pop-rtt" id="rtt-rp">--</span></div>
+                <progress class="pop-progress" id="bar-rp" max="100" value="0" aria-label="RTMPS Primary latency quality"></progress>
+                <span class="pop-host">a.rtmps.youtube.com</span>
+              </div>
+              <div class="pop-tile" id="pop-rtmps-bak">
+                <div class="pop-top"><span class="pop-name">RTMPS Backup</span><span class="pop-rtt" id="rtt-rb">--</span></div>
+                <progress class="pop-progress" id="bar-rb" max="100" value="0" aria-label="RTMPS Backup latency quality"></progress>
+                <span class="pop-host">b.rtmps.youtube.com</span>
+              </div>
+              <div class="pop-tile" id="pop-hls-pri">
+                <div class="pop-top"><span class="pop-name">HLS Primary</span><span class="pop-rtt" id="rtt-hp">--</span></div>
+                <progress class="pop-progress" id="bar-hp" max="100" value="0" aria-label="HLS Primary latency quality"></progress>
+                <span class="pop-host">a.upload.youtube.com &middot; copy=0</span>
+              </div>
+              <div class="pop-tile" id="pop-hls-bak">
+                <div class="pop-top"><span class="pop-name">HLS Backup</span><span class="pop-rtt" id="rtt-hb">--</span></div>
+                <progress class="pop-progress" id="bar-hb" max="100" value="0" aria-label="HLS Backup latency quality"></progress>
+                <span class="pop-host">b.upload.youtube.com &middot; copy=1</span>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <div class="field-row-head">
+                <span class="field-label">YouTube Stream Key Vault (0600)</span>
+                <span class="field-hint mono-val" id="vault-status-text">Not Set</span>
+              </div>
+              <div class="input-action-row key-input-row">
+                <select id="select-key-kind" class="studio-select" aria-label="Stream key kind">
+                  <option value="default">default</option>
+                  <option value="rtmps">rtmps</option>
+                  <option value="hls">hls</option>
+                  <option value="upload">upload</option>
+                </select>
+                <input id="input-key" class="studio-input" type="password" autocomplete="off" placeholder="Paste Stream Key (never shown or logged)">
+                <button id="btn-save-key" class="btn-pill btn-subtle-sm" type="button">Save 0600</button>
+              </div>
             </div>
           </div>
 
@@ -209,22 +281,6 @@
               <button class="choice-pill" data-kbps="4500" type="button">4500 kbps</button>
               <button class="choice-pill active" data-kbps="6000" type="button">6000 kbps</button>
               <button class="choice-pill" data-kbps="8000" type="button">8000 kbps</button>
-            </div>
-          </div>
-
-          <div class="field-group">
-            <div class="field-row-head">
-              <span class="field-label">YouTube Stream Key Vault (0600)</span>
-              <span class="field-hint mono-val" id="vault-status-text">Not Set</span>
-            </div>
-            <div class="input-action-row key-input-row">
-              <select id="select-key-kind" class="studio-select" aria-label="Stream key kind">
-                <option value="default">default</option>
-                <option value="rtmps">rtmps</option>
-                <option value="hls">hls</option>
-              </select>
-              <input id="input-key" class="studio-input" type="password" autocomplete="off" placeholder="Paste YouTube Stream Key (never shown or logged)">
-              <button id="btn-save-key" class="btn-pill btn-subtle-sm" type="button">Save 0600</button>
             </div>
           </div>
 

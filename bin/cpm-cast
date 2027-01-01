@@ -21,11 +21,19 @@ from cpmcast.config import (  # noqa: E402
     DEFAULT_IPC_SOCK,
     key_vault_status,
     load_config,
+    load_stream_key,
+    save_config,
     save_stream_key,
 )
 from cpmcast.cpm_bridge import DISK_A_DIR, KERNEL_BIN, exec_cpm_command  # noqa: E402
 from cpmcast.preflight import run_youtube_preflight  # noqa: E402
 from cpmcast.privacy_guard import PrivacyGuard  # noqa: E402
+from cpmcast.upload_transport import (  # noqa: E402
+    normalize_upload_base_url,
+    probe_upload_server,
+    register_upload_account,
+    verify_upload_account,
+)
 
 
 def cmd_probe(_args: argparse.Namespace) -> int:
@@ -85,15 +93,58 @@ def cmd_key(args: argparse.Namespace) -> int:
         print(json.dumps(key_vault_status(), indent=2))
         return 0
     if args.key_action == "set":
+        prompt_label = "Upload API Key" if args.kind == "upload" else f"YouTube Stream Key ({args.kind})"
         if sys.stdin.isatty():
-            val = getpass.getpass(f"Enter YouTube Stream Key ({args.kind}, hidden): ").strip()
+            val = getpass.getpass(f"Enter {prompt_label} (hidden): ").strip()
         else:
             val = sys.stdin.read().strip()
         if not val:
             print("Aborted: empty key.", file=sys.stderr)
             return 1
         path = save_stream_key(val, kind=args.kind)
-        print(f"Saved YouTube stream key ({args.kind}) securely to {path} (mode 0600).")
+        print(f"Saved {prompt_label} securely to {path} (mode 0600).")
+        return 0
+    return 1
+
+
+def cmd_upload(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    base_url = normalize_upload_base_url(args.base_url or cfg.upload_base_url)
+    if args.upload_action == "status":
+        api_key = load_stream_key("upload")
+        res = probe_upload_server(base_url=base_url, api_key=api_key, timeout_sec=3.0)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.upload_action == "connect":
+        if sys.stdin.isatty():
+            api_key = getpass.getpass("Enter Upload API Key (upl_live_..., hidden): ").strip()
+        else:
+            api_key = sys.stdin.read().strip()
+        if not api_key:
+            print("Aborted: empty Upload API key.", file=sys.stderr)
+            return 1
+        creator = verify_upload_account(base_url, api_key)
+        path = save_stream_key(api_key, kind="upload")
+        cfg.upload_base_url = base_url
+        cfg.upload_handle = str(creator.get("handle", ""))
+        cfg.upload_display_name = str(creator.get("display_name", ""))
+        save_config(cfg)
+        print(f"Linked Upload account @{cfg.upload_handle} ({cfg.upload_display_name}) via {path} (0600).")
+        return 0
+    if args.upload_action == "register":
+        reg = register_upload_account(
+            base_url,
+            handle=args.handle,
+            display_name=args.name or args.handle,
+            creator_type="human",
+        )
+        path = save_stream_key(reg["api_key"], kind="upload")
+        creator = reg["creator"]
+        cfg.upload_base_url = base_url
+        cfg.upload_handle = str(creator.get("handle", ""))
+        cfg.upload_display_name = str(creator.get("display_name", ""))
+        save_config(cfg)
+        print(f"Created & linked Upload channel @{cfg.upload_handle} via {path} (0600).")
         return 0
     return 1
 
@@ -175,9 +226,15 @@ def main() -> int:
     p_exec.add_argument("cpm_cmd", nargs="+", help="CP/M command and arguments")
     p_exec.add_argument("--json", action="store_true", help="Emit structured JSON telemetry")
 
-    p_key = sub.add_parser("key", help="Manage 0600 YouTube Stream Key Vault (never passed on argv)")
+    p_key = sub.add_parser("key", help="Manage 0600 Upload & YouTube Stream Key Vault (never passed on argv)")
     p_key.add_argument("key_action", choices=["set", "status"])
-    p_key.add_argument("--kind", choices=["default", "rtmps", "hls"], default="default")
+    p_key.add_argument("--kind", choices=["default", "rtmps", "hls", "upload"], default="upload")
+
+    p_upl = sub.add_parser("upload", help="Link or inspect your Upload account for immediate one-click live streaming")
+    p_upl.add_argument("upload_action", choices=["status", "connect", "register"])
+    p_upl.add_argument("--base-url", default="", help="Upload server URL (default http://127.0.0.1:8800)")
+    p_upl.add_argument("--handle", default="", help="Handle for 'register'")
+    p_upl.add_argument("--name", default="", help="Display name for 'register'")
 
     args = p.parse_args()
     if args.action is None or args.action in ("app", "deck"):
@@ -194,6 +251,8 @@ def main() -> int:
         return cmd_exec(args)
     if args.action == "key":
         return cmd_key(args)
+    if args.action == "upload":
+        return cmd_upload(args)
     return 1
 
 

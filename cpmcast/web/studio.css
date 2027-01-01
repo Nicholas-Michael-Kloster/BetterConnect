@@ -808,6 +808,51 @@ html, body {
   background: var(--surface-hover);
 }
 
+.chip-btn.active {
+  background: var(--gem-blue-soft);
+  border-color: var(--gem-blue-border);
+  color: #FFFFFF;
+}
+
+.chip-btn.is-live-chip {
+  background: var(--gem-pink-soft);
+  border-color: var(--gem-pink-border);
+  color: #FFFFFF;
+}
+
+.dest-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.upload-status-card {
+  background: var(--surface-alt);
+  border: 1px solid var(--gem-blue-border);
+  border-radius: var(--radius-sm);
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.upload-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.upload-acct-name {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* Transport Role & Byte Badges */
 .transport-badges {
   display: grid;
@@ -963,6 +1008,10 @@ html, body {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
+}
+
+.pill-choice-row.proto-choice-row {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 .choice-pill {
@@ -1365,6 +1414,10 @@ html, body {
 
   .pop-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .pill-choice-row.proto-choice-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .pip-controls-row {

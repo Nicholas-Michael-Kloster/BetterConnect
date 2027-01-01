@@ -30,9 +30,18 @@ from .config import (
     load_config,
     load_stream_key,
     save_config,
+    save_stream_key,
 )
 from .preflight import run_youtube_preflight
 from .privacy_guard import PrivacyGuard
+from .upload_transport import (
+    UploadLiveIngest,
+    auto_provision_local_upload_account,
+    is_loopback_upload_url,
+    normalize_upload_base_url,
+    register_upload_account,
+    verify_upload_account,
+)
 from .wayland_portal import WaylandScreenCastPortal
 from .youtube_transport import YouTubeHlsIngest, YouTubeRtmpsDualIngest
 
@@ -366,6 +375,10 @@ class BroadcastMediaEngine:
         self.guard = PrivacyGuard(on_trip=self._on_privacy_guard_trip, config_dir=config_dir)
         self.hls_transport: Optional[YouTubeHlsIngest] = None
         self.rtmps_transport: Optional[YouTubeRtmpsDualIngest] = None
+        self.upload_transport: Optional[UploadLiveIngest] = None
+        self.last_upload_stream_id: str = ""
+        self.last_upload_watch_url: str = ""
+        self.last_upload_archive_url: str = ""
 
         self.pipeline: Optional[Gst.Pipeline] = None
         self.preview_sink: Optional[Gst.Element] = None
@@ -787,18 +800,22 @@ class BroadcastMediaEngine:
             ctx.arc(22, 22, 5.5, 0, 2 * math.pi)
             ctx.fill()
             ctx.set_source_rgb(1.0, 1.0, 1.0)
+            status_lbl = f"ON AIR  {transport_mode.upper()}"
             ctx.move_to(36, 27)
-            ctx.show_text(f"ON AIR  {transport_mode.upper()}")
+            ctx.show_text(status_lbl)
         else:
             ctx.set_source_rgb(0.376, 0.647, 0.980)
             ctx.arc(22, 22, 5.5, 0, 2 * math.pi)
             ctx.fill()
             ctx.set_source_rgb(0.784, 0.804, 0.839)
+            status_lbl = "STANDBY"
             ctx.move_to(36, 27)
-            ctx.show_text("STANDBY")
+            ctx.show_text(status_lbl)
 
+        st_ext = ctx.text_extents(status_lbl)
+        title_x = max(int(36 + st_ext.x_advance + 18), min(215, int(w * 0.22)))
         ctx.set_source_rgb(0.95, 0.96, 0.99)
-        ctx.move_to(min(215, int(w * 0.2)), 27)
+        ctx.move_to(title_x, 27)
         ctx.show_text(overlay_text[:80])
 
         rec_tag = "  REC" if recording else ""
@@ -913,8 +930,11 @@ class BroadcastMediaEngine:
             with self._transport_lock:
                 hls = self.hls_transport
                 rtmps = self.rtmps_transport
+                upl = self.upload_transport
             kbps = 0
-            if hls is not None:
+            if upl is not None:
+                kbps = int(upl.telemetry().get("kbps", 0))
+            elif hls is not None:
                 kbps = int(hls.telemetry().get("kbps", 0))
             elif rtmps is not None:
                 kbps = int(rtmps.telemetry().get("kbps", 0))
@@ -1091,9 +1111,10 @@ class BroadcastMediaEngine:
             return Gst.FlowReturn.OK
         with self._transport_lock:
             transport = self.hls_transport
+            upload_tr = self.upload_transport
         with self._rec_lock:
             has_rec = self._rec_file is not None
-        if transport is None and not has_rec:
+        if transport is None and upload_tr is None and not has_rec:
             return Gst.FlowReturn.OK
         buf = sample.get_buffer()
         ok, mapinfo = buf.map(Gst.MapFlags.READ)
@@ -1113,6 +1134,8 @@ class BroadcastMediaEngine:
                         pass
             if transport is not None:
                 transport.push_ts_chunk(payload, is_keyframe=(not is_delta))
+            if upload_tr is not None:
+                upload_tr.push_ts_chunk(payload, is_keyframe=(not is_delta))
         return Gst.FlowReturn.OK
 
     def _on_flv_sample(self, sink: Gst.Element) -> Gst.FlowReturn:
@@ -1581,13 +1604,20 @@ class BroadcastMediaEngine:
             was_live = self.live
             old_hls = self.hls_transport
             old_rtmps = self.rtmps_transport
+            old_upload = self.upload_transport
             self.hls_transport = None
             self.rtmps_transport = None
+            self.upload_transport = None
             self.live = False
             self.transport_mode = "idle"
             self._live_start_ts = 0.0
 
         # Blocking transport .join() runs strictly outside _transport_lock and _lock
+        if old_upload is not None:
+            old_upload.stop()
+            if old_upload.archive_watch_url:
+                with self._lock:
+                    self.last_upload_archive_url = old_upload.archive_watch_url
         if old_hls is not None:
             old_hls.stop()
         if old_rtmps is not None:
@@ -1596,13 +1626,159 @@ class BroadcastMediaEngine:
             self.guard.restore_dnd()
         return was_live
 
-    def start_live(self, mode: str = "rtmps") -> str:
+    def configure_upload(
+        self,
+        *,
+        base_url: Optional[str] = None,
+        title: Optional[str] = None,
+        auto_archive: Optional[bool] = None,
+    ) -> str:
+        with self._lock:
+            if base_url is not None:
+                self.cfg.upload_base_url = normalize_upload_base_url(base_url)
+            if title is not None:
+                clean_title = title.strip().replace("\u2014", "-")[:160]
+                if clean_title:
+                    self.cfg.upload_stream_title = clean_title
+            if auto_archive is not None:
+                self.cfg.upload_auto_archive = bool(auto_archive)
+            cur_url = self.cfg.upload_base_url
+            cur_title = self.cfg.upload_stream_title
+        with self._cfg_lock:
+            save_config(self.cfg, self.config_dir)
+        self._notify()
+        return f"UPLOAD CONFIG SAVED: {cur_url} | {cur_title}\r\n"
+
+    def connect_upload_account(
+        self,
+        *,
+        api_key: str,
+        base_url: Optional[str] = None,
+        title: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        target_url = normalize_upload_base_url(base_url if base_url is not None else self.cfg.upload_base_url)
+        creator = verify_upload_account(target_url, api_key)
+        save_stream_key(api_key, kind="upload", config_dir=self.config_dir)
+        with self._lock:
+            self.cfg.upload_base_url = target_url
+            self.cfg.upload_handle = str(creator.get("handle", ""))
+            self.cfg.upload_display_name = str(creator.get("display_name", ""))
+            if title is not None and title.strip():
+                self.cfg.upload_stream_title = title.strip().replace("\u2014", "-")[:160]
+        with self._cfg_lock:
+            save_config(self.cfg, self.config_dir)
+        self._notify()
+        return creator
+
+    def register_upload_channel(
+        self,
+        *,
+        handle: str,
+        display_name: str,
+        base_url: Optional[str] = None,
+        title: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        target_url = normalize_upload_base_url(base_url if base_url is not None else self.cfg.upload_base_url)
+        reg = register_upload_account(target_url, handle=handle, display_name=display_name, creator_type="human")
+        save_stream_key(reg["api_key"], kind="upload", config_dir=self.config_dir)
+        creator = reg["creator"]
+        with self._lock:
+            self.cfg.upload_base_url = target_url
+            self.cfg.upload_handle = str(creator.get("handle", ""))
+            self.cfg.upload_display_name = str(creator.get("display_name", ""))
+            if title is not None and title.strip():
+                self.cfg.upload_stream_title = title.strip().replace("\u2014", "-")[:160]
+        with self._cfg_lock:
+            save_config(self.cfg, self.config_dir)
+        self._notify()
+        return creator
+
+    def start_live(self, mode: str = "upload") -> str:
         mode = mode.lower().strip()
-        if mode not in ("rtmps", "hls", "dual"):
-            mode = "rtmps"
+        if mode not in ("upload", "rtmps", "hls", "dual"):
+            mode = "upload"
 
         with self._pipe_op_lock:
             self._stop_live_internal()
+
+            if mode == "upload":
+                try:
+                    base_url = normalize_upload_base_url(self.cfg.upload_base_url)
+                except ValueError as exc:
+                    return f"ERROR: INVALID UPLOAD SERVER URL ({exc})\r\n"
+
+                try:
+                    upload_key = load_stream_key("upload", self.config_dir)
+                except (ValueError, OSError) as exc:
+                    return f"ERROR: INVALID UPLOAD API KEY ({exc})\r\n"
+
+                auto_msg = ""
+                if not upload_key:
+                    if is_loopback_upload_url(base_url):
+                        try:
+                            prov = auto_provision_local_upload_account(base_url)
+                            upload_key = prov["api_key"]
+                            creator = prov["creator"]
+                            save_stream_key(upload_key, kind="upload", config_dir=self.config_dir)
+                            with self._lock:
+                                self.cfg.upload_handle = str(creator.get("handle", ""))
+                                self.cfg.upload_display_name = str(creator.get("display_name", ""))
+                            with self._cfg_lock:
+                                save_config(self.cfg, self.config_dir)
+                            auto_msg = f" (LINKED @{self.cfg.upload_handle})"
+                        except Exception as exc:
+                            return f"ERROR: UPLOAD SERVER UNAVAILABLE AT {base_url} ({exc})\r\n"
+                    else:
+                        return "ERROR: NO UPLOAD API KEY IN ~/.config/cpm-cast/upload.key (LINK IN CONNECT TAB OR RUN 'betterconnect key set --kind upload')\r\n"
+
+                with self._lock:
+                    stream_title = self.cfg.upload_stream_title or "Live from BetterConnect"
+                    auto_archive = bool(self.cfg.upload_auto_archive)
+                    w, h, fps, br = self.cfg.width, self.cfg.height, self.cfg.fps, self.cfg.bitrate_kbps
+
+                try:
+                    new_upload = UploadLiveIngest(
+                        base_url=base_url,
+                        api_key=upload_key,
+                        title=stream_title,
+                        description="Live stream directly from BetterConnect (Nuclide Research |||).",
+                        width=w,
+                        height=h,
+                        fps=float(fps),
+                        bitrate_kbps=br,
+                        auto_archive=auto_archive,
+                    )
+                except Exception as exc:
+                    return f"ERROR: UPLOAD LIVE START FAILED ({exc})\r\n"
+
+                if self.cfg.auto_dnd:
+                    self.guard.engage_dnd()
+
+                with self._lock:
+                    if new_upload.creator_handle:
+                        self.cfg.upload_handle = new_upload.creator_handle
+                    if new_upload.creator_display_name:
+                        self.cfg.upload_display_name = new_upload.creator_display_name
+                    self.last_upload_stream_id = new_upload.stream_id
+                    self.last_upload_watch_url = new_upload.watch_url
+                    self.last_upload_archive_url = ""
+                    handle = self.cfg.upload_handle or "upload"
+                with self._cfg_lock:
+                    save_config(self.cfg, self.config_dir)
+
+                with self._transport_lock:
+                    self.upload_transport = new_upload
+                    self.live = True
+                    self.transport_mode = "upload"
+                    self._live_start_ts = time.monotonic()
+
+                self._render_hud_pixbuf()
+                self._notify()
+                return (
+                    f"UPLOAD LIVE STARTED [@{handle}]{auto_msg} -> {new_upload.watch_url} "
+                    f"(GNOME DND LOCKED, KEY REDACTED)\r\n"
+                )
+
             rtmps_key: Optional[str] = None
             hls_key: Optional[str] = None
             if mode in ("rtmps", "dual"):
@@ -1651,14 +1827,16 @@ class BroadcastMediaEngine:
 
     def stop_live(self) -> str:
         with self._pipe_op_lock:
+            with self._transport_lock:
+                prev_mode = self.transport_mode
             was_live = self._stop_live_internal()
             self._render_hud_pixbuf()
             self._notify()
-            return (
-                "YOUTUBE STREAM STOPPED GRACEFULLY & GNOME DND RESTORED\r\n"
-                if was_live
-                else "STREAM ALREADY IDLE\r\n"
-            )
+            if not was_live:
+                return "STREAM ALREADY IDLE\r\n"
+            if prev_mode == "upload":
+                return "UPLOAD LIVE STREAM STOPPED GRACEFULLY (VOD ARCHIVING) & GNOME DND RESTORED\r\n"
+            return "YOUTUBE STREAM STOPPED GRACEFULLY & GNOME DND RESTORED\r\n"
 
     def trigger_yt_failover(self) -> str:
         with self._transport_lock:
@@ -1686,7 +1864,7 @@ class BroadcastMediaEngine:
         return "\r\n".join(lines) + "\r\n"
 
     def _is_vault_ready(self) -> bool:
-        for kind in ("default", "rtmps", "hls"):
+        for kind in ("default", "rtmps", "hls", "upload"):
             try:
                 if load_stream_key(kind, self.config_dir):
                     return True
@@ -1701,6 +1879,7 @@ class BroadcastMediaEngine:
             live_start_ts = self._live_start_ts
             hls = self.hls_transport
             rtmps = self.rtmps_transport
+            upl = self.upload_transport
 
         with self._rec_lock:
             recording = self.recording
@@ -1734,6 +1913,16 @@ class BroadcastMediaEngine:
             target_bitrate = self.cfg.bitrate_kbps
             encoder_backend = self.encoder_backend
             encoder_hw = self.encoder_hw
+            default_transport = self.cfg.default_transport
+            upload_base_url = self.cfg.upload_base_url
+            upload_handle = self.cfg.upload_handle
+            upload_display_name = self.cfg.upload_display_name
+            upload_stream_title = self.cfg.upload_stream_title
+            upload_auto_archive = bool(self.cfg.upload_auto_archive)
+            upload_stream_id = self.last_upload_stream_id if live and transport_mode == "upload" else ""
+            upload_watch_url = self.last_upload_watch_url
+            upload_archive_url = self.last_upload_archive_url
+            upload_hls_url = ""
 
         primary_ok = False
         backup_ok = False
@@ -1754,6 +1943,24 @@ class BroadcastMediaEngine:
 
         ht: Optional[Dict[str, Any]] = None
         rt: Optional[Dict[str, Any]] = None
+        ut: Optional[Dict[str, Any]] = None
+        if upl is not None:
+            ut = upl.telemetry()
+            primary_ok = bool(ut.get("primary_ok", False))
+            backup_ok = False
+            primary_status = str(ut.get("primary_status", "IDLE"))
+            backup_status = "UPLOAD_DIRECT"
+            primary_rtt = float(ut.get("primary_rtt_ms", 0.0))
+            kbps = int(ut.get("kbps", 0))
+            segments_sent = int(ut.get("segments_sent", 0))
+            retries += int(ut.get("retries", 0))
+            primary_bytes += int(ut.get("primary_bytes", 0))
+            upload_stream_id = str(ut.get("upload_stream_id", upload_stream_id))
+            upload_watch_url = str(ut.get("upload_watch_url", upload_watch_url))
+            upload_hls_url = str(ut.get("upload_hls_url", ""))
+            if ut.get("upload_handle"):
+                upload_handle = str(ut["upload_handle"])
+
         if hls is not None:
             ht = hls.telemetry()
             primary_ok = bool(ht.get("primary_ok", False))
@@ -1790,19 +1997,21 @@ class BroadcastMediaEngine:
             else:
                 backup_bytes += int(rt.get("backup_bytes", 0))
 
-        if live or hls is not None or rtmps is not None:
+        if live or hls is not None or rtmps is not None or upl is not None:
             if primary_ok and backup_ok:
                 active_role = "DUAL"
             elif primary_ok:
-                active_role = "PRIMARY"
+                active_role = "UPLOAD" if upl is not None else "PRIMARY"
             elif backup_ok:
                 active_role = "BACKUP"
+            elif ut is not None and "active_ingest_role" in ut:
+                active_role = str(ut["active_ingest_role"])
             elif ht is not None and "active_ingest_role" in ht:
                 active_role = str(ht["active_ingest_role"])
             elif rt is not None and "active_ingest_role" in rt:
                 active_role = str(rt["active_ingest_role"])
 
-        tcode = {"idle": 0, "rtmps": 1, "hls": 2, "dual": 3}.get(transport_mode, 0)
+        tcode = {"idle": 0, "rtmps": 1, "hls": 2, "dual": 3, "upload": 4}.get(transport_mode, 0)
         return {
             "live": live,
             "shield": shield,
@@ -1838,6 +2047,16 @@ class BroadcastMediaEngine:
             "dropped": dropped,
             "transport_mode": transport_mode,
             "transport_code": tcode,
+            "default_transport": default_transport,
+            "upload_base_url": upload_base_url,
+            "upload_handle": upload_handle,
+            "upload_display_name": upload_display_name,
+            "upload_stream_title": upload_stream_title,
+            "upload_auto_archive": upload_auto_archive,
+            "upload_stream_id": upload_stream_id,
+            "upload_watch_url": upload_watch_url,
+            "upload_hls_url": upload_hls_url,
+            "upload_archive_url": upload_archive_url,
             "audio_peak": audio_peak,
             "audio_peak_db": round(audio_peak_db, 1),
             "segments_sent": segments_sent,
@@ -1923,6 +2142,8 @@ class BroadcastMediaEngine:
             with self._lock:
                 lbl = self.screen_label
             msg = f"BIOS LINKED: {lbl}\r\n"
+        elif cmd == "live_upload":
+            msg = self.start_live("upload")
         elif cmd == "live_rtmps":
             msg = self.start_live("rtmps")
         elif cmd == "live_hls":

@@ -1,4 +1,4 @@
-; A:LIVE.COM - Start Public YouTube Live broadcast (HLS default, RTMPS, or DUAL)
+; A:LIVE.COM - Start Live broadcast (UPLOAD default, HLS, RTMPS, or DUAL)
         ORG 0100H
 
 BDOS        EQU 0005H
@@ -10,6 +10,7 @@ PORT_DMA    EQU 4AH
 CMD_RTMPS   EQU 02H
 CMD_HLS     EQU 03H
 CMD_DUAL    EQU 04H
+CMD_UPLOAD  EQU 1EH
 
 START:
         OUT (PORT_DMA), A
@@ -19,7 +20,12 @@ START:
         JR Z, DO_RTMPS
         CP 'D'
         JR Z, DO_DUAL
-        ; Default or 'H' -> YouTube HLS HTTPS PUT Active-Active Primary+Backup
+        CP 'H'
+        JR Z, DO_HLS
+        ; Default or 'U' -> Direct Live Stream to Linked Upload Account
+        LD A, CMD_UPLOAD
+        JR SEND
+DO_HLS:
         LD A, CMD_HLS
         JR SEND
 DO_RTMPS:

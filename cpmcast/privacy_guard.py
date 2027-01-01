@@ -34,6 +34,7 @@ DEFAULT_SENSITIVE_PATTERNS = (
     "youtube.key",
     "youtube_hls.key",
     "youtube_rtmps.key",
+    "upload.key",
     "/.env",
     " .env",
     "=.env",
@@ -224,7 +225,7 @@ class PrivacyGuard:
 
     def _vault_key_values(self) -> List[str]:
         vals: List[str] = []
-        for kname in ("youtube.key", "youtube_rtmps.key", "youtube_hls.key"):
+        for kname in ("youtube.key", "youtube_rtmps.key", "youtube_hls.key", "upload.key"):
             kf = self.config_dir / kname
             try:
                 if kf.is_symlink() or not kf.exists():
