@@ -161,6 +161,24 @@ static bool json_get_string(const char *json, const char *key, char *out, size_t
             if (*p == 'n') ch = '\n';
             else if (*p == 'r') ch = '\r';
             else if (*p == 't') ch = '\t';
+            else if (*p == 'u' &&
+                     isxdigit((unsigned char)p[1]) &&
+                     isxdigit((unsigned char)p[2]) &&
+                     isxdigit((unsigned char)p[3]) &&
+                     isxdigit((unsigned char)p[4])) {
+                char hex[5];
+                unsigned long cp;
+                hex[0] = p[1];
+                hex[1] = p[2];
+                hex[2] = p[3];
+                hex[3] = p[4];
+                hex[4] = '\0';
+                cp = strtoul(hex, NULL, 16);
+                p += 4;
+                if (cp == 0x00B7u) ch = '|';
+                else if (cp >= 0x20u && cp <= 0x7Eu) ch = (char)cp;
+                else ch = '?';
+            }
             else ch = *p;
         } else {
             ch = *p;

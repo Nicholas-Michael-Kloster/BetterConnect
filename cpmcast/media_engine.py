@@ -1989,7 +1989,8 @@ class BroadcastMediaEngine:
                 msg = "PIP USAGE: PIP [TL|TR|BL|BR] [S|M|L]\r\n"
         elif cmd == "probe":
             pf = run_youtube_preflight(timeout_sec=2.5)
-            lines = [f"YOUTUBE 4-POP TLS PREFLIGHT ({pf.get('recommendation', '')}):"]
+            rec_ascii = str(pf.get("recommendation", "")).replace("\u00b7", "|")
+            lines = [f"YOUTUBE 4-POP TLS PREFLIGHT ({rec_ascii}):"]
             for ep in pf.get("endpoints", []):
                 st_str = (
                     f"OK {ep['rtt_ms']}ms {ep['tls_version']}"
