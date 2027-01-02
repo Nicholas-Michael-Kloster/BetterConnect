@@ -16,6 +16,7 @@ from .config import CONFIG_DIR, key_vault_status, load_stream_key, save_stream_k
 from .cpm_bridge import REPO_ROOT, exec_cpm_command
 from .media_engine import BroadcastMediaEngine
 from .preflight import run_youtube_preflight
+from .qr_svg import render_qr_svg
 from .upload_transport import DEFAULT_UPLOAD_BASE_URL, normalize_upload_base_url, probe_upload_server
 
 
@@ -199,6 +200,28 @@ class BetterConnectStudioServer:
 
                 if path == "/api/state":
                     self._send_json(200, server_ref.build_state_payload())
+                    return
+
+                if path == "/api/upload/chat":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    sid = (qs.get("stream_id", [""])[0] or "").strip() or None
+                    try:
+                        chat_res = server_ref.engine.get_upload_chat(stream_id=sid)
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        self._send_json(200, {"ok": True, "stream_id": sid or "", "messages": [], "stale": True, "error": str(exc)})
+                        return
+                    self._send_json(200, {"ok": True, **chat_res})
+                    return
+
+                if path == "/api/upload/qr.svg":
+                    snap = server_ref.engine.snapshot()
+                    share_url = str(snap.get("share_url") or DEFAULT_UPLOAD_BASE_URL)
+                    try:
+                        svg = render_qr_svg(share_url, border=3, pixel_size=200)
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_bytes(200, svg.encode("utf-8"), "image/svg+xml; charset=utf-8")
                     return
 
                 if path == "/preview.mjpg":
@@ -390,6 +413,85 @@ class BetterConnectStudioServer:
                     )
                     return
 
+                if path == "/api/upload/chat":
+                    raw_msg = body.get("body", "")
+                    raw_sid = body.get("stream_id")
+                    if not isinstance(raw_msg, str) or not raw_msg.strip():
+                        self._send_json(400, {"ok": False, "error": "empty_chat_message"})
+                        return
+                    if raw_sid is not None and not isinstance(raw_sid, str):
+                        self._send_json(400, {"ok": False, "error": "invalid_stream_id"})
+                        return
+                    try:
+                        res = server_ref.engine.send_upload_chat(raw_msg.strip(), stream_id=raw_sid)
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
+                    except (OSError, RuntimeError) as exc:
+                        self._send_json(502, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(200, {"ok": True, **res})
+                    return
+
+                if path == "/api/upload/clip":
+                    raw_title = body.get("title")
+                    if raw_title is not None and not isinstance(raw_title, str):
+                        self._send_json(400, {"ok": False, "error": "invalid_clip_title"})
+                        return
+                    sync_flag = bool(body.get("sync", False))
+                    res = server_ref.engine.clip_last_30s(
+                        title=(raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None),
+                        upload_async=(not sync_flag),
+                    )
+                    status_code = 200 if res.get("ok") else 400
+                    self._send_json(status_code, {**res, "state": server_ref.build_state_payload()})
+                    return
+
+                if path == "/api/upload/tunnel":
+                    act = str(body.get("action", "status")).strip().lower()
+                    try:
+                        if act in ("start", "on"):
+                            st = server_ref.engine.start_tunnel(wait_sec=10.0)
+                        elif act in ("stop", "off"):
+                            st = server_ref.engine.stop_tunnel()
+                        elif act == "status":
+                            snap = server_ref.engine.snapshot()
+                            st = snap.get("tunnel") or {}
+                        else:
+                            raise ValueError("invalid_tunnel_action")
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
+                    msg = (
+                        f"Public share tunnel active: {st.get('public_watch_url')}"
+                        if st.get("active")
+                        else (st.get("error") or f"Public share tunnel: {st.get('state', 'stopped')}")
+                    )
+                    self._send_json(
+                        200,
+                        {"ok": True, "tunnel": st, "message": msg, "state": server_ref.build_state_payload()},
+                    )
+                    return
+
+                if path == "/api/upload/resume":
+                    raw_sid = body.get("stream_id")
+                    if raw_sid is not None and not isinstance(raw_sid, str):
+                        self._send_json(400, {"ok": False, "error": "invalid_stream_id"})
+                        return
+                    sid = (raw_sid.strip() if isinstance(raw_sid, str) and raw_sid.strip() else "")
+                    if not sid:
+                        sid = str(server_ref.engine.snapshot().get("upload_last_stream_id") or "")
+                    if not sid:
+                        self._send_json(400, {"ok": False, "error": "no_previous_stream_id"})
+                        return
+                    msg = server_ref.engine.start_live("upload", resume_stream_id=sid)
+                    ok = not msg.startswith("ERROR:")
+                    self._send_json(
+                        200 if ok else 400,
+                        {"ok": ok, "message": msg.strip(), "state": server_ref.build_state_payload()},
+                    )
+                    return
+
                 if path == "/api/open-upload":
                     snap = server_ref.engine.snapshot()
                     base_u = DEFAULT_UPLOAD_BASE_URL
@@ -562,6 +664,28 @@ class BetterConnectStudioServer:
             if raw_text is None or not isinstance(raw_text, str):
                 raise ValueError("invalid_overlay_text")
             return self.engine.set_overlay_text(raw_text)
+        if action == "pin_chat":
+            raw_body = body.get("body", "")
+            raw_author = body.get("author", "")
+            raw_handle = body.get("handle", "")
+            raw_type = body.get("creator_type", "human")
+            if not isinstance(raw_body, str) or not raw_body.strip():
+                raise ValueError("invalid_chat_body")
+            return self.engine.set_pinned_chat(
+                author=str(raw_author or raw_handle or "viewer"),
+                handle=str(raw_handle or raw_author or "viewer"),
+                creator_type=str(raw_type or "human"),
+                body=raw_body,
+            )
+        if action == "clear_pin_chat":
+            return self.engine.clear_pinned_chat()
+        if action == "clip_30s":
+            raw_title = body.get("title")
+            res = self.engine.clip_last_30s(
+                title=(raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None),
+                upload_async=True,
+            )
+            return str(res.get("message", "Clip captured"))
         if action == "restore_window":
             if hasattr(self.engine, "restore_window_async"):
                 return str(self.engine.restore_window_async())

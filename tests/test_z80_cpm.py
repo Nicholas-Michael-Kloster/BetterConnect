@@ -65,12 +65,12 @@ class _MockBiosIpcServer:
 
 
 class TestZ80AndCpmKernel(unittest.TestCase):
-    def test_kernel_and_all_14_coms_exist(self) -> None:
+    def test_kernel_and_all_16_coms_exist(self) -> None:
         self.assertTrue(KERNEL_BIN.exists(), "bin/cpm-kernel not compiled")
         expected = {
-            "AUDIT.COM", "DIR.COM", "HELP.COM", "LIVE.COM", "MIXER.COM",
+            "AUDIT.COM", "CLIP.COM", "DIR.COM", "HELP.COM", "LIVE.COM", "MIXER.COM",
             "OVERLAY.COM", "PIP.COM", "PROBE.COM", "REC.COM",
-            "SHIELD.COM", "STATUS.COM", "STOP.COM", "WINDOW.COM", "YT.COM",
+            "SHIELD.COM", "STATUS.COM", "STOP.COM", "TUNNEL.COM", "WINDOW.COM", "YT.COM",
         }
         actual = {p.name for p in DISK_A_DIR.glob("*.COM")}
         self.assertEqual(expected, actual, f"COM mismatch: missing={expected - actual}, extra={actual - expected}")
@@ -151,6 +151,8 @@ LOOP:
             ("PIP TL BOGUS", "PIP USAGE: PIP [TL|TR|BL|BR] [S|M|L]"),
             ("PIP ?", "USAGE: PIP [TL|TR|BL|BR] [S|M|L]"),
             ("PROBE", "BIOS[SIM]: PROBE OFFLINE"),
+            ("CLIP", "BIOS[SIM]: CLIP 30S REQUESTED"),
+            ("TUNNEL STATUS", "BIOS[SIM]: TUNNEL OFFLINE"),
             ("YT", "BIOS[OFFLINE]: yt_status"),
             ("YT FAILOVER", "BIOS[OFFLINE]: yt_failover"),
             ("AUDIT", "BIOS[OFFLINE]: audit"),

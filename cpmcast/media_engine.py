@@ -34,12 +34,19 @@ from .config import (
 )
 from .preflight import run_youtube_preflight
 from .privacy_guard import PrivacyGuard
+from .tunnel_manager import PublicTunnelManager
 from .upload_transport import (
+    TsVideoKeyframeTracker,
     UploadLiveIngest,
     auto_provision_local_upload_account,
+    claim_upload_pair_code,
+    fetch_upload_live_chat,
     is_loopback_upload_url,
+    is_pair_code_candidate,
     normalize_upload_base_url,
+    post_upload_live_chat,
     register_upload_account,
+    upload_video_clip_to_upload,
     verify_upload_account,
 )
 from .wayland_portal import WaylandScreenCastPortal
@@ -316,6 +323,7 @@ class BroadcastMediaEngine:
         self._flv_hdr_lock = threading.Lock()
         self._portal_lock = threading.Lock()
         self._cfg_lock = threading.Lock()
+        self._clip_lock = threading.Lock()
 
         self.live: bool = False
         self.shield: bool = False
@@ -353,6 +361,25 @@ class BroadcastMediaEngine:
         self.recording_bytes: int = 0
         self._rec_start_ts: float = 0.0
 
+        # Bounded 30-second in-RAM MPEG-TS GOP ring buffer for instant highlight clips
+        self._clip_ring: Deque[Tuple[float, Optional[int], bytes]] = collections.deque()
+        self._clip_ring_bytes: int = 0
+        self._clip_ring_max_sec: float = 32.0
+        self._clip_ring_max_bytes: int = 32 * 1024 * 1024
+        self._clip_ts_tracker = TsVideoKeyframeTracker()
+        self._clip_state: str = "idle"  # idle | uploading | ready | error
+        self._clip_count: int = 0
+        self._last_clip_path: str = ""
+        self._last_clip_video_id: str = ""
+        self._last_clip_watch_url: str = ""
+        self._last_clip_error: str = ""
+
+        # On-air pinned viewer chat banner (Cairo overlay above lower-third HUD)
+        self.pinned_chat: Optional[Dict[str, str]] = None
+
+        # Managed loopback public share tunnel (cloudflared)
+        self.tunnel = PublicTunnelManager()
+
         # Cached FLV header + codec sequence tags for late-start RTMPS replay
         self._flv_headers: List[bytes] = []
         self._flv_seq_count: int = 0
@@ -386,10 +413,12 @@ class BroadcastMediaEngine:
         self._compositor: Optional[Gst.Element] = None
         self._standby_ovl: Optional[Gst.Element] = None
         self._cam_ovl: Optional[Gst.Element] = None
+        self._chat_pin_ovl: Optional[Gst.Element] = None
         self._hud_ovl: Optional[Gst.Element] = None
         self._shield_ovl: Optional[Gst.Element] = None
         self._blank_pixbuf: Optional[GdkPixbuf.Pixbuf] = None
         self._standby_pixbuf: Optional[GdkPixbuf.Pixbuf] = None
+        self._chat_pin_pixbuf: Optional[GdkPixbuf.Pixbuf] = None
         self._hud_pixbuf: Optional[GdkPixbuf.Pixbuf] = None
         self._shield_pixbuf: Optional[GdkPixbuf.Pixbuf] = None
         self._v_enc: Optional[Gst.Element] = None
@@ -480,6 +509,16 @@ class BroadcastMediaEngine:
         hud_ovl.set_property("offset-y", max(0, h - hud_h))
         hud_ovl.set_property("alpha", 1.0 if self.show_overlay else 0.0)
         self._hud_ovl = hud_ovl
+
+        # On-Air Pinned Chat Overlay (positioned cleanly above lower-third HUD)
+        pin_w = min(760, max(320, int(w * 0.56)))
+        pin_h = 80 if h >= 720 else 56
+        self._chat_pin_size = (pin_w, pin_h)
+        chat_pin_ovl = Gst.ElementFactory.make("gdkpixbufoverlay", "chat_pin_ovl")
+        chat_pin_ovl.set_property("offset-x", 28)
+        chat_pin_ovl.set_property("offset-y", max(12, h - hud_h - pin_h - 14))
+        chat_pin_ovl.set_property("alpha", 0.0)
+        self._chat_pin_ovl = chat_pin_ovl
 
         # 1-Frame Privacy Shield Card (centered on zeroed Obsidian full canvas)
         card_w = min(980, max(440, int(w * 0.52)))
@@ -632,7 +671,7 @@ class BroadcastMediaEngine:
         flv_sink.connect("new-sample", self._on_flv_sample)
 
         core_elements = [
-            bg_src, bg_caps, comp, comp_caps, standby_ovl, cam_ovl, hud_ovl, shield_ovl, pre_tee,
+            bg_src, bg_caps, comp, comp_caps, standby_ovl, cam_ovl, chat_pin_ovl, hud_ovl, shield_ovl, pre_tee,
             *prev_elements,
             enc_q, *enc_chain, h264_caps, h264_parse, v_tee,
             amix, sil_src, sil_caps, a_caps, a_level, a_conv, a_enc, a_parse, a_tee,
@@ -652,7 +691,8 @@ class BroadcastMediaEngine:
         assert comp.link(comp_caps)
         assert comp_caps.link(standby_ovl)
         assert standby_ovl.link(cam_ovl)
-        assert cam_ovl.link(hud_ovl)
+        assert cam_ovl.link(chat_pin_ovl)
+        assert chat_pin_ovl.link(hud_ovl)
         assert hud_ovl.link(shield_ovl)
         assert shield_ovl.link(pre_tee)
 
@@ -707,6 +747,7 @@ class BroadcastMediaEngine:
                 self._desk_vol = self._attach_pulse_audio(pipe, amix, "desk", self.cfg.desktop_monitor_device, mute=not self.desk_on)
 
         self._render_standby_pixbuf()
+        self._render_chat_pin_pixbuf()
         self._render_hud_pixbuf()
         self._render_shield_pixbuf()
 
@@ -865,22 +906,24 @@ class BroadcastMediaEngine:
             ctx.move_to(46, base_y)
             ctx.show_text(status_lbl)
 
-        st_ext = ctx.text_extents(status_lbl)
-        title_x = max(int(46 + st_ext.x_advance + 24), min(240, int(w * 0.20)))
-        ctx.select_font_face("sans-serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        ctx.set_font_size(font_sz)
-        ctx.set_source_rgb(0.97, 0.98, 1.0)
-        ctx.move_to(title_x, base_y)
-        ctx.show_text(overlay_text[:80])
-
         ctx.select_font_face("monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        ctx.set_font_size(max(12, font_sz - 2))
+        ctx.set_font_size(max(11, font_sz - 2))
         rec_tag = "   REC" if recording else ""
         badges = f"MIC:{'ON' if mic_on else '--'}   DESK:{'ON' if desk_on else '--'}   CAM:{'ON' if cam_on else '--'}{rec_tag}"
         bext = ctx.text_extents(badges)
+        badge_x = w - bext.width - 24
         ctx.set_source_rgb(0.68, 0.72, 0.78)
-        ctx.move_to(w - bext.width - 26, base_y)
+        ctx.move_to(badge_x, base_y)
         ctx.show_text(badges)
+
+        st_ext = ctx.text_extents(status_lbl)
+        title_x = max(int(46 + st_ext.x_advance + 22), min(240, int(w * 0.20)))
+        avail_title_w = max(60.0, badge_x - title_x - 20.0)
+        ctx.select_font_face("sans-serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        ctx.set_source_rgb(0.97, 0.98, 1.0)
+        _fit_font_size(ctx, overlay_text[:80], font_sz, max_width=avail_title_w, min_size=9.5)
+        ctx.move_to(title_x, base_y)
+        ctx.show_text(overlay_text[:80])
 
         pb = _cairo_surface_to_pixbuf(surf)
         self._hud_pixbuf = pb
@@ -888,6 +931,132 @@ class BroadcastMediaEngine:
         with self._ovl_lock:
             _gst_set_property(self._hud_ovl, "alpha", 1.0 if visible else 0.0)
             _gst_set_property(self._hud_ovl, "pixbuf", pb if visible else (self._blank_pixbuf or pb))
+
+    def _compute_chat_pin_position(self) -> Tuple[int, int]:
+        w, h = self.cfg.width, self.cfg.height
+        pin_w, pin_h = self._chat_pin_size
+        hud_h = getattr(self, "_hud_height", 54 if h >= 720 else 36)
+        with self._lock:
+            cam_on = self.cam_on
+            pip_corner = self.pip_corner
+            show_ovl = self.show_overlay
+        ox = w - pin_w - 28 if (cam_on and pip_corner == "bl") else 28
+        oy = h - (hud_h + 14 if show_ovl else 24) - pin_h
+        return max(12, ox), max(12, oy)
+
+    def _render_chat_pin_pixbuf(self) -> None:
+        if self._chat_pin_ovl is None:
+            return
+        with self._lock:
+            pin = dict(self.pinned_chat) if self.pinned_chat else None
+            shield = self.shield
+
+        ox, oy = self._compute_chat_pin_position()
+        if not pin or shield:
+            with self._ovl_lock:
+                _gst_set_property(self._chat_pin_ovl, "offset-x", ox)
+                _gst_set_property(self._chat_pin_ovl, "offset-y", oy)
+                _gst_set_property(self._chat_pin_ovl, "alpha", 0.0)
+                if self._blank_pixbuf is not None:
+                    _gst_set_property(self._chat_pin_ovl, "pixbuf", self._blank_pixbuf)
+            return
+
+        cw, ch = self._chat_pin_size
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, cw, ch)
+        ctx = cairo.Context(surf)
+        is_ai = pin.get("creator_type") == "ai"
+
+        # Rounded obsidian smoked-glass lower-third chat pin plate
+        rad = min(14.0, ch * 0.22)
+        ctx.new_sub_path()
+        ctx.arc(cw - rad - 1, rad + 1, rad, -math.pi / 2, 0)
+        ctx.arc(cw - rad - 1, ch - rad - 1, rad, 0, math.pi / 2)
+        ctx.arc(rad + 1, ch - rad - 1, rad, math.pi / 2, math.pi)
+        ctx.arc(rad + 1, rad + 1, rad, math.pi, 3 * math.pi / 2)
+        ctx.close_path()
+
+        ctx.set_source_rgba(0.039, 0.055, 0.094, 0.94)
+        ctx.fill_preserve()
+        ctx.set_line_width(1.25)
+        if is_ai:
+            ctx.set_source_rgba(0.957, 0.447, 0.714, 0.58)
+        else:
+            ctx.set_source_rgba(0.376, 0.647, 0.980, 0.58)
+        ctx.stroke()
+
+        # Left vertical optical accent bar (Blue for Human, Pink for AI)
+        if is_ai:
+            ctx.set_source_rgb(0.925, 0.282, 0.600)
+        else:
+            ctx.set_source_rgb(0.231, 0.510, 0.965)
+        ctx.rectangle(8, 10, 4, ch - 20)
+        ctx.fill()
+
+        # Header line: PINNED CHAT | [HUMAN/AI] @handle
+        badge = "AI AGENT" if is_ai else "LIVE CHAT"
+        author = pin.get("handle") or pin.get("author") or "viewer"
+        if not author.startswith("@"):
+            author = f"@{author}"
+        hdr = f"{badge}  |  {author}"
+        ctx.select_font_face("monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        if is_ai:
+            ctx.set_source_rgb(0.957, 0.447, 0.714)
+        else:
+            ctx.set_source_rgb(0.576, 0.773, 0.992)
+        _fit_font_size(ctx, hdr, 13 if ch >= 72 else 10, max_width=cw - 36, min_size=8.0)
+        ctx.move_to(22, ch * 0.34)
+        ctx.show_text(hdr)
+
+        # Body message text (clean single-line fit with ellipsis)
+        body = " ".join(str(pin.get("body") or "").replace("\u2014", "-").split())
+        if len(body) > 108:
+            body = body[:105] + "..."
+        ctx.select_font_face("sans-serif", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        ctx.set_source_rgb(0.97, 0.98, 1.0)
+        _fit_font_size(ctx, body, 18 if ch >= 72 else 13, max_width=cw - 36, min_size=10.0)
+        ctx.move_to(22, ch * 0.76)
+        ctx.show_text(body)
+
+        pb = _cairo_surface_to_pixbuf(surf)
+        self._chat_pin_pixbuf = pb
+        with self._ovl_lock:
+            _gst_set_property(self._chat_pin_ovl, "offset-x", ox)
+            _gst_set_property(self._chat_pin_ovl, "offset-y", oy)
+            _gst_set_property(self._chat_pin_ovl, "alpha", 1.0)
+            _gst_set_property(self._chat_pin_ovl, "pixbuf", pb)
+
+    def set_pinned_chat(
+        self,
+        *,
+        author: str,
+        body: str,
+        creator_type: str = "human",
+        handle: str = "",
+    ) -> str:
+        clean_body = " ".join(str(body or "").strip().replace("\u2014", "-").split())[:240]
+        if not clean_body:
+            raise ValueError("Cannot pin an empty chat message.")
+        clean_handle = str(handle or author or "viewer").strip().lstrip("@")[:40]
+        clean_author = str(author or clean_handle).strip()[:80]
+        ctype = "ai" if str(creator_type).lower() == "ai" else "human"
+        with self._lock:
+            self.pinned_chat = {
+                "author": clean_author,
+                "handle": clean_handle,
+                "creator_type": ctype,
+                "body": clean_body,
+                "pinned_at": datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+            }
+        self._render_chat_pin_pixbuf()
+        self._notify()
+        return f"ON-AIR CHAT PINNED: @{clean_handle}: {clean_body[:60]}\r\n"
+
+    def clear_pinned_chat(self) -> str:
+        with self._lock:
+            self.pinned_chat = None
+        self._render_chat_pin_pixbuf()
+        self._notify()
+        return "ON-AIR CHAT PIN CLEARED\r\n"
 
     def _render_shield_pixbuf(self) -> None:
         if self._shield_ovl is None:
@@ -994,6 +1163,13 @@ class BroadcastMediaEngine:
                 _gst_set_property(self._cam_ovl, "alpha", 1.0 if want_cam else 0.0)
                 if not want_cam and self._blank_pixbuf is not None:
                     _gst_set_property(self._cam_ovl, "pixbuf", self._blank_pixbuf)
+            if self._chat_pin_ovl is not None:
+                pin_visible = bool(self.pinned_chat and not shield)
+                _gst_set_property(self._chat_pin_ovl, "alpha", 1.0 if pin_visible else 0.0)
+                if pin_visible and self._chat_pin_pixbuf is not None:
+                    _gst_set_property(self._chat_pin_ovl, "pixbuf", self._chat_pin_pixbuf)
+                elif not pin_visible and self._blank_pixbuf is not None:
+                    _gst_set_property(self._chat_pin_ovl, "pixbuf", self._blank_pixbuf)
             if self._hud_ovl is not None:
                 _gst_set_property(self._hud_ovl, "alpha", 1.0 if hud_visible else 0.0)
                 if hud_visible and self._hud_pixbuf is not None:
@@ -1222,33 +1398,47 @@ class BroadcastMediaEngine:
         sample = sink.emit("pull-sample")
         if sample is None:
             return Gst.FlowReturn.OK
+        buf = sample.get_buffer()
+        ok, mapinfo = buf.map(Gst.MapFlags.READ)
+        if not ok:
+            return Gst.FlowReturn.OK
+        try:
+            payload = bytes(mapinfo.data)
+            is_delta = bool(buf.has_flags(Gst.BufferFlags.DELTA_UNIT))
+        finally:
+            buf.unmap(mapinfo)
+
+        # Continuously maintain the bounded 30-second in-RAM MPEG-TS GOP ring buffer
+        now_mono = time.monotonic()
+        with self._clip_lock:
+            kf_off = self._clip_ts_tracker.find_video_keyframe_offset(payload)
+            self._clip_ring.append((now_mono, kf_off, payload))
+            self._clip_ring_bytes += len(payload)
+            cutoff = now_mono - self._clip_ring_max_sec
+            while len(self._clip_ring) > 1 and (
+                self._clip_ring[0][0] < cutoff or self._clip_ring_bytes > self._clip_ring_max_bytes
+            ):
+                _ts0, _kf0, old_chunk = self._clip_ring.popleft()
+                self._clip_ring_bytes -= len(old_chunk)
+
+        with self._rec_lock:
+            rec_f = self._rec_file
+            if rec_f is not None:
+                try:
+                    rec_f.write(payload)
+                    self.recording_bytes += len(payload)
+                except Exception:
+                    pass
+
         with self._transport_lock:
             transport = self.hls_transport
             upload_tr = self.upload_transport
-        with self._rec_lock:
-            has_rec = self._rec_file is not None
-        if transport is None and upload_tr is None and not has_rec:
-            return Gst.FlowReturn.OK
-        buf = sample.get_buffer()
-        ok, mapinfo = buf.map(Gst.MapFlags.READ)
-        if ok:
-            try:
-                payload = bytes(mapinfo.data)
-                is_delta = bool(buf.has_flags(Gst.BufferFlags.DELTA_UNIT))
-            finally:
-                buf.unmap(mapinfo)
-            with self._rec_lock:
-                rec_f = self._rec_file
-                if rec_f is not None:
-                    try:
-                        rec_f.write(payload)
-                        self.recording_bytes += len(payload)
-                    except Exception:
-                        pass
-            if transport is not None:
-                transport.push_ts_chunk(payload, is_keyframe=(not is_delta))
-            if upload_tr is not None:
-                upload_tr.push_ts_chunk(payload, is_keyframe=(not is_delta))
+        if transport is not None:
+            transport.push_ts_chunk(payload, is_keyframe=(not is_delta))
+        if upload_tr is not None:
+            # Pass is_keyframe=None so UploadLiveIngest tracks true H.264 video IDR boundaries
+            # directly from MPEG-TS packets (never mis-splitting on AAC audio packets).
+            upload_tr.push_ts_chunk(payload, is_keyframe=None)
         return Gst.FlowReturn.OK
 
     def _on_flv_sample(self, sink: Gst.Element) -> Gst.FlowReturn:
@@ -1318,6 +1508,7 @@ class BroadcastMediaEngine:
     def stop(self) -> None:
         self._stop_ipc_server()
         self.guard.stop_watchdog()
+        self.tunnel.stop()
         self.stop_live()
         self.stop_recording()
         with self._pipe_op_lock:
@@ -1579,6 +1770,7 @@ class BroadcastMediaEngine:
             if need_restart and self._cam_pipe is not None:
                 self._stop_camera_pip()
                 self._start_camera_pip()
+            self._render_chat_pin_pixbuf()
             self._notify()
             return f"PIP LAYOUT: corner={cur_corner.upper()} size={cur_size.upper()} ({cam_w}x{cam_h})\r\n"
 
@@ -1770,8 +1962,15 @@ class BroadcastMediaEngine:
         title: Optional[str] = None,
     ) -> Dict[str, Any]:
         target_url = normalize_upload_base_url(base_url if base_url is not None else self.cfg.upload_base_url)
-        creator = verify_upload_account(target_url, api_key)
-        save_stream_key(api_key, kind="upload", config_dir=self.config_dir)
+        cleaned = str(api_key or "").strip()
+        if is_pair_code_candidate(cleaned):
+            claimed = claim_upload_pair_code(target_url, cleaned)
+            raw_key = str(claimed["api_key"])
+            creator = claimed["creator"]
+        else:
+            raw_key = cleaned
+            creator = verify_upload_account(target_url, raw_key)
+        save_stream_key(raw_key, kind="upload", config_dir=self.config_dir)
         with self._lock:
             self.cfg.upload_base_url = target_url
             self.cfg.upload_handle = str(creator.get("handle", ""))
@@ -1806,7 +2005,159 @@ class BroadcastMediaEngine:
         self._notify()
         return creator
 
-    def start_live(self, mode: str = "upload") -> str:
+    def clip_last_30s(
+        self,
+        *,
+        title: Optional[str] = None,
+        upload_async: bool = True,
+    ) -> Dict[str, Any]:
+        """Snapshot the last ~30s from the in-RAM MPEG-TS GOP ring buffer, save locally, and publish to Upload."""
+        with self._clip_lock:
+            entries = list(self._clip_ring)
+            if not entries:
+                return {"ok": False, "message": "CLIP: GOP RING BUFFER EMPTY (WAIT 2s FOR KEYFRAME)"}
+            # Start cleanly at the exact 188B byte offset of the earliest video IDR keyframe in the ring
+            start_idx = 0
+            start_off = 0
+            for idx, (_ts, kf_off, _data) in enumerate(entries):
+                if kf_off is not None:
+                    start_idx = idx
+                    start_off = kf_off
+                    break
+            sliced = entries[start_idx:]
+            duration_est = max(0.0, sliced[-1][0] - sliced[0][0]) if len(sliced) >= 2 else 0.0
+            first_bytes = sliced[0][2][start_off:] if start_off > 0 else sliced[0][2]
+            raw_ts = first_bytes + b"".join(item[2] for item in sliced[1:])
+            ts_bytes = self._clip_ts_tracker.ensure_psi_prefix(raw_ts)
+
+        if len(ts_bytes) < 188 * 4:
+            return {"ok": False, "message": "CLIP: BUFFER WARMING UP (<1s), TRY AGAIN"}
+
+        self.recordings_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        clip_path = self.recordings_dir / f"Clip_{stamp}.ts"
+        clip_path.write_bytes(ts_bytes)
+
+        with self._lock:
+            base_url = self.cfg.upload_base_url
+            default_title = self.cfg.upload_stream_title or "BetterConnect Live"
+        hms = datetime.datetime.now().strftime("%H:%M:%S")
+        clip_title = (title or f"Clip: {default_title} ({hms})").strip().replace("\u2014", "-")[:160]
+
+        with self._clip_lock:
+            self._clip_state = "uploading"
+            self._last_clip_path = str(clip_path)
+            self._last_clip_error = ""
+
+        def _publish() -> Dict[str, Any]:
+            try:
+                norm_url = normalize_upload_base_url(base_url)
+                api_key = load_stream_key("upload", self.config_dir)
+                if not api_key and is_loopback_upload_url(norm_url):
+                    prov = auto_provision_local_upload_account(norm_url)
+                    api_key = prov["api_key"]
+                    save_stream_key(api_key, kind="upload", config_dir=self.config_dir)
+                    creator = prov["creator"]
+                    with self._lock:
+                        self.cfg.upload_handle = str(creator.get("handle", ""))
+                        self.cfg.upload_display_name = str(creator.get("display_name", ""))
+                    with self._cfg_lock:
+                        save_config(self.cfg, self.config_dir)
+                if not api_key:
+                    raise ValueError("No Upload API key configured; saved local clip only.")
+                video = upload_video_clip_to_upload(
+                    norm_url,
+                    api_key,
+                    ts_bytes,
+                    title=clip_title,
+                    description=f"Instant {duration_est:.1f}s highlight clip from BetterConnect.",
+                    tags=["clip", "betterconnect", "highlight"],
+                    filename=clip_path.name,
+                    sync=True,
+                )
+                vid_id = str(video.get("id", ""))
+                watch_url = str(video.get("watch_url") or (f"{norm_url}/watch/{vid_id}" if vid_id else ""))
+                with self._clip_lock:
+                    self._clip_state = "ready"
+                    self._clip_count += 1
+                    self._last_clip_video_id = vid_id
+                    self._last_clip_watch_url = watch_url
+                    self._last_clip_error = ""
+                self._notify()
+                return {
+                    "ok": True,
+                    "status": "ready",
+                    "clip_path": str(clip_path),
+                    "bytes": len(ts_bytes),
+                    "duration_sec": round(duration_est, 1),
+                    "video_id": vid_id,
+                    "watch_url": watch_url,
+                    "message": f"CLIP PUBLISHED ({len(ts_bytes) // 1024} KB) -> {watch_url}",
+                }
+            except Exception as exc:
+                with self._clip_lock:
+                    self._clip_state = "error"
+                    self._last_clip_error = str(exc)
+                self._notify()
+                return {
+                    "ok": False,
+                    "status": "error",
+                    "clip_path": str(clip_path),
+                    "bytes": len(ts_bytes),
+                    "duration_sec": round(duration_est, 1),
+                    "error": str(exc),
+                    "message": f"CLIP SAVED LOCALLY ({clip_path.name}), UPLOAD ERR: {exc}",
+                }
+
+        if upload_async:
+            threading.Thread(target=_publish, name="bc-upload-clip", daemon=True).start()
+            self._notify()
+            return {
+                "ok": True,
+                "status": "uploading",
+                "clip_path": str(clip_path),
+                "bytes": len(ts_bytes),
+                "duration_sec": round(duration_est, 1),
+                "message": f"CLIP CAPTURED ({duration_est:.1f}s, {len(ts_bytes) // 1024} KB) -> UPLOADING TO UPLOAD...",
+            }
+        return _publish()
+
+    def get_upload_chat(self, stream_id: Optional[str] = None, limit: int = 100) -> Dict[str, Any]:
+        with self._lock:
+            base_url = self.cfg.upload_base_url
+            sid = str(stream_id or self.last_upload_stream_id or "").strip()
+        if not sid:
+            return {"stream_id": "", "messages": []}
+        msgs = fetch_upload_live_chat(base_url, sid, limit=limit)
+        return {"stream_id": sid, "messages": msgs}
+
+    def send_upload_chat(self, body: str, stream_id: Optional[str] = None) -> Dict[str, Any]:
+        with self._lock:
+            base_url = self.cfg.upload_base_url
+            sid = str(stream_id or self.last_upload_stream_id or "").strip()
+        if not sid:
+            raise ValueError("No active Upload live stream to chat in.")
+        api_key = load_stream_key("upload", self.config_dir)
+        if not api_key:
+            raise ValueError("Link an Upload account in Connect before sending live chat.")
+        msg = post_upload_live_chat(base_url, api_key, sid, body)
+        return {"stream_id": sid, "message": msg}
+
+    def start_tunnel(self, wait_sec: float = 10.0) -> Dict[str, Any]:
+        with self._lock:
+            base_url = self.cfg.upload_base_url
+            sid = self.last_upload_stream_id if (self.live and self.transport_mode == "upload") else ""
+        self.tunnel.start(base_url, wait_sec=wait_sec)
+        st = self.tunnel.status(stream_id=sid)
+        self._notify()
+        return st
+
+    def stop_tunnel(self) -> Dict[str, Any]:
+        st = self.tunnel.stop()
+        self._notify()
+        return st
+
+    def start_live(self, mode: str = "upload", resume_stream_id: Optional[str] = None) -> str:
         mode = mode.lower().strip()
         if mode not in ("upload", "rtmps", "hls", "dual"):
             mode = "upload"
@@ -1860,6 +2211,7 @@ class BroadcastMediaEngine:
                         fps=float(fps),
                         bitrate_kbps=br,
                         auto_archive=auto_archive,
+                        resume_stream_id=resume_stream_id,
                     )
                 except Exception as exc:
                     return f"ERROR: UPLOAD LIVE START FAILED ({exc})\r\n"
@@ -1887,8 +2239,9 @@ class BroadcastMediaEngine:
 
                 self._render_hud_pixbuf()
                 self._notify()
+                verb = "RESUMED" if resume_stream_id else "STARTED"
                 return (
-                    f"UPLOAD LIVE STARTED [@{handle}]{auto_msg} -> {new_upload.watch_url} "
+                    f"UPLOAD LIVE {verb} [@{handle}]{auto_msg} -> {new_upload.watch_url} "
                     f"(GNOME DND LOCKED, KEY REDACTED)\r\n"
                 )
 
@@ -2009,6 +2362,19 @@ class BroadcastMediaEngine:
             hist_kbps = list(self._hist_kbps)
             hist_audio = list(self._hist_audio)
 
+        with self._clip_lock:
+            clip_buf_sec = (
+                round(max(0.0, self._clip_ring[-1][0] - self._clip_ring[0][0]), 1)
+                if len(self._clip_ring) >= 2
+                else 0.0
+            )
+            clip_state = self._clip_state
+            clip_count = self._clip_count
+            last_clip_path = self._last_clip_path
+            last_clip_video_id = self._last_clip_video_id
+            last_clip_watch_url = self._last_clip_watch_url
+            last_clip_error = self._last_clip_error
+
         with self._lock:
             shield = self.shield
             mic_on = self.mic_on
@@ -2023,6 +2389,7 @@ class BroadcastMediaEngine:
             screen_label = self.screen_label
             overlay_text = self.overlay_text
             show_overlay = self.show_overlay
+            pinned_chat = dict(self.pinned_chat) if self.pinned_chat else None
             target_bitrate = self.cfg.bitrate_kbps
             encoder_backend = self.encoder_backend
             encoder_hw = self.encoder_hw
@@ -2033,6 +2400,7 @@ class BroadcastMediaEngine:
             upload_stream_title = self.cfg.upload_stream_title
             upload_auto_archive = bool(self.cfg.upload_auto_archive)
             upload_stream_id = self.last_upload_stream_id if live and transport_mode == "upload" else ""
+            upload_last_stream_id = self.last_upload_stream_id
             upload_watch_url = self.last_upload_watch_url
             upload_archive_url = self.last_upload_archive_url
             upload_hls_url = ""
@@ -2124,6 +2492,19 @@ class BroadcastMediaEngine:
             elif rt is not None and "active_ingest_role" in rt:
                 active_role = str(rt["active_ingest_role"])
 
+        tunnel_st = self.tunnel.status(stream_id=upload_stream_id)
+        share_url = ""
+        if tunnel_st.get("active") and tunnel_st.get("public_watch_url"):
+            share_url = str(tunnel_st["public_watch_url"])
+        elif upload_watch_url and live and transport_mode == "upload":
+            share_url = upload_watch_url
+        elif upload_archive_url:
+            share_url = upload_archive_url
+        elif upload_handle:
+            share_url = f"{upload_base_url.rstrip('/')}/channel/{upload_handle}"
+        else:
+            share_url = f"{upload_base_url.rstrip('/')}/"
+
         tcode = {"idle": 0, "rtmps": 1, "hls": 2, "dual": 3, "upload": 4}.get(transport_mode, 0)
         return {
             "live": live,
@@ -2167,9 +2548,20 @@ class BroadcastMediaEngine:
             "upload_stream_title": upload_stream_title,
             "upload_auto_archive": upload_auto_archive,
             "upload_stream_id": upload_stream_id,
+            "upload_last_stream_id": upload_last_stream_id,
             "upload_watch_url": upload_watch_url,
             "upload_hls_url": upload_hls_url,
             "upload_archive_url": upload_archive_url,
+            "share_url": share_url,
+            "tunnel": tunnel_st,
+            "pinned_chat": pinned_chat,
+            "clip_buffer_sec": clip_buf_sec,
+            "clip_status": clip_state,
+            "clip_count": clip_count,
+            "last_clip_path": last_clip_path,
+            "last_clip_video_id": last_clip_video_id,
+            "last_clip_watch_url": last_clip_watch_url,
+            "last_clip_error": last_clip_error,
             "audio_peak": audio_peak,
             "audio_peak_db": round(audio_peak_db, 1),
             "segments_sent": segments_sent,
@@ -2345,6 +2737,31 @@ class BroadcastMediaEngine:
             msg = self.guard.format_audit_report()
         elif cmd == "set_overlay":
             msg = self.set_overlay_text(arg)
+        elif cmd == "clip_30s":
+            res = self.clip_last_30s(title=arg.strip() or None, upload_async=True)
+            msg = str(res.get("message", "CLIP DISPATCHED")) + "\r\n"
+        elif cmd == "tunnel":
+            tok = arg.strip().upper()
+            if tok in ("ON", "START"):
+                st = self.start_tunnel(wait_sec=10.0)
+                if st.get("active"):
+                    msg = f"TUNNEL ACTIVE: {st['public_watch_url']}\r\n"
+                else:
+                    msg = f"TUNNEL {str(st.get('state', 'ERR')).upper()}: {st.get('error', 'initializing')}\r\n"
+            elif tok in ("OFF", "STOP"):
+                self.stop_tunnel()
+                msg = "TUNNEL STOPPED\r\n"
+            elif tok in ("", "STATUS", "ST"):
+                with self._lock:
+                    sid = self.last_upload_stream_id if (self.live and self.transport_mode == "upload") else ""
+                st = self.tunnel.status(stream_id=sid)
+                if st.get("active"):
+                    msg = f"TUNNEL: ACTIVE -> {st['public_watch_url']}\r\n"
+                else:
+                    avail = "READY" if st.get("available") else "CLOUDFLARED_MISSING"
+                    msg = f"TUNNEL: {str(st.get('state', 'stopped')).upper()} ({avail})\r\n"
+            else:
+                msg = "USAGE: TUNNEL [ON|OFF|STATUS]\r\n"
         else:
             msg = f"BIOS: UNKNOWN CMD {cmd}\r\n"
 

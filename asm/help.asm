@@ -18,6 +18,8 @@ MSG_HELP:
         DB "WINDOW              Open Wayland ScreenCast Window Picker", 0DH, 0AH
         DB "LIVE [UPLOAD|HLS|RTMPS|DUAL] Start Upload or YouTube Live", 0DH, 0AH
         DB "STOP                Stop live stream & restore DND", 0DH, 0AH
+        DB "CLIP [title]        Clip last 30s GOP ring to Upload VOD", 0DH, 0AH
+        DB "TUNNEL [ON|OFF|ST]  Public cloudflared share link & QR", 0DH, 0AH
         DB "REC [ON|OFF|STATUS] Local MPEG-TS broadcast recording", 0DH, 0AH
         DB "PIP [TL|TR|BL|BR] [S|M|L] Set camera PiP corner and size", 0DH, 0AH
         DB "PROBE               Run 4-POP YouTube TLS RTT preflight", 0DH, 0AH

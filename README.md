@@ -12,7 +12,8 @@ Single-socket desktop broadcasters commonly fail live technical streams in three
 3. Password managers, `.env` files, or desktop notification banners appear on air when no runtime isolation boundary is enforced.
 
 **BetterConnect 2.2** addresses all three at the systems level:
-- **One-Click Direct Live Streaming to Upload (`Go Live · Upload` / `A:LIVE.COM`):** Selecting **Go Live** dispatches `LIVE UPLOAD` (`BC_CMD_LIVE_UPLOAD = 0x1E`, port `0x46` mode `4`) to start an authenticated broadcast on your linked Upload account (`POST /api/v1/live/start` -> IDR-aligned 2.0s `PUT /api/v1/live/{id}/segment` -> `POST /api/v1/live/{id}/end`). Link an existing Upload API key (`0600` `upload.key`), create a channel in the Connect tab, or auto-link a local loopback Upload channel on first click; completed live broadcasts archive automatically to permanent VOD with SHA-384 provenance receipts.
+- **One-Click Direct Live Streaming to Upload (`Go Live · Upload` / `A:LIVE.COM`):** Selecting **Go Live** dispatches `LIVE UPLOAD` (`BC_CMD_LIVE_UPLOAD = 0x1E`, port `0x46` mode `4`) to start an authenticated broadcast on your linked Upload account (`POST /api/v1/live/start` -> `TsVideoKeyframeTracker` PAT+PMT+IDR aligned 2.0s `PUT /api/v1/live/{id}/segment` -> `POST /api/v1/live/{id}/end`, plus automatic `POST /api/v1/live/{id}/resume` recovery). Link an Upload API key (`0600` `upload.key`), claim a one-time 6-char Upload Pair Code, create a channel in Connect, or auto-link a local loopback Upload channel on first click; completed live broadcasts archive automatically to permanent VOD with synchronized Chat Replay and SHA-384 receipts.
+- **Studio Live Loop (`Chat`, On-Air Pinning, `Clip 30s`, Public Tunnel + QR):** Monitor and reply to Upload live chat right inside BetterConnect's **Chat** tab, click **Pin On-Air** to composite viewer comments onto the live `1080p30` Cairo broadcast feed (auto-dodging PiP and Privacy Shield), click **Clip 30s** or run `A>CLIP` (`BC_CMD_CLIP = 0x1F`) to publish the last 30 seconds from an in-RAM MPEG-TS GOP ring buffer straight to Upload VOD while remaining on air, and toggle a managed `cloudflared` share tunnel (`A>TUNNEL`, `BC_CMD_TUNNEL = 0x20`) with a pure-SVG zero-CDN QR code (`/api/upload/qr.svg`).
 - **Deterministic Synchronous Control Kernel (Z80 CP/M 2.2):** Every command executes a real assembled Z80 `.COM` binary inside a loop-bounded ISO C99 Z80 emulator (`c_src/z80.c`, `c_src/cpm_bios.c`, `c_src/cpm_main.c`) with a hard instruction-step watchdog and key-aware JSON telemetry projection (`pre(state)` snapshot registers).
 - **4-Endpoint YouTube TLS Preflight (`Test RTT` / `betterconnect probe` / `A:PROBE.COM`):** Probes `a.rtmps.youtube.com`, `b.rtmps.youtube.com`, `a.upload.youtube.com`, and `b.upload.youtube.com` concurrently over TLS 1.2/1.3, reporting separated TCP + TLS RTT, active cipher suite, and bitrate/protocol guidance.
 - **Active-Active Dual-Path Ingest & Late-Start Header Replay:** A single closed-GOP CBR encode pass (`1080p30`, exact `2.00s` IDR keyframes, AAC-LC `48 kHz` `128 kbps`) feeds Primary + Backup endpoints concurrently over isolated auto-reconnecting **RTMPS** (`a.rtmps.youtube.com` + `b.rtmps.youtube.com?backup=1`) or pure-RAM IDR-aligned **HLS HTTPS PUT** (`copy=0` + `copy=1`). Cached FLV sequence headers (`FLV` + `onMetaData` + AVC/AAC tags) replay automatically on late RTMPS start without dropping initial frames, and telemetry tracks active Primary/Backup throughput and grounded RTMPS connect latency without dropping reported `kbps` to zero during failover.
@@ -31,7 +32,7 @@ Single-socket desktop broadcasters commonly fail live technical streams in three
 +-----------------------------------------------------------------------+
 |  Z80 CPU + CP/M 2.2 KERNEL (ISO C99: c_src/z80.c, c_src/cpm_bios.c)   |
 |  Page 0 (0x0000 BIOS, 0x0005 BDOS, 0x005C FCB, 0x0080 DMA)            |
-|  14 Drive A: .COM Binaries -> AF_UNIX NDJSON BIOS Ports (0x40..0x4C)  |
+|  16 Drive A: .COM Binaries -> AF_UNIX NDJSON BIOS Ports (0x40..0x4C)  |
 +----------------------------------+------------------------------------+
                                    | AF_UNIX NDJSON IPC
                                    v
@@ -66,22 +67,24 @@ betterconnect upload status  # Verify Upload server reachability & linked accoun
 betterconnect upload connect # Link an existing Upload API key (0600, O_NOFOLLOW)
 betterconnect probe        # Measure live TCP/TLS RTT & cipher across 4 YouTube POPs
 betterconnect key set      # Save Upload or YouTube stream key securely (0600, O_NOFOLLOW)
-betterconnect doctor       # Verify kernel, 14 .COMs, GStreamer, encoder, PipeWire, TLS & Mono audit
+betterconnect doctor       # Verify kernel, 16 .COMs, GStreamer, encoder, PipeWire, TLS & Mono audit
 betterconnect shell        # Open interactive Z80 CP/M 2.2 A> broadcast console
 betterconnect exec STATUS  # Run one Drive A: .COM binary against the live media engine
 ```
 
 *(Alias `cpm-cast` remains installed and equivalent.)*
 
-## 3. Drive A: 14 Assembled Z80 `.COM` Commands
+## 3. Drive A: 16 Assembled Z80 `.COM` Commands
 
 | CP/M Command | Binary | BIOS Port / Action |
 | :--- | :--- | :--- |
-| `DIR` | `A:DIR.COM` | List all 14 assembled Drive `A:` `.COM` binaries |
+| `DIR` | `A:DIR.COM` | List all 16 assembled Drive `A:` `.COM` binaries |
 | `STATUS` | `A:STATUS.COM` | Read BIOS ports `0x41..0x4C` (`STATUS`, `EXT_STATUS`, `PIP_STATE`) and format telemetry in Z80 code |
 | `WINDOW` | `A:WINDOW.COM` | Trigger non-blocking Wayland `xdg-desktop-portal` ScreenCast picker (`PersistMode=2`) |
 | `LIVE [UPLOAD\|RTMPS\|HLS\|DUAL]` | `A:LIVE.COM` | Lock GNOME DND and start Upload Live (default) or dual-path YouTube Live broadcast |
 | `STOP` | `A:STOP.COM` | Flush `#EXT-X-ENDLIST` / RTMPS EOS, stop broadcast, and restore GNOME DND |
+| `CLIP [title]` | `A:CLIP.COM` | Snapshot last 30s MPEG-TS GOP ring buffer to disk + publish instant highlight VOD (`0x1F`) |
+| `TUNNEL [ON\|OFF\|STATUS]` | `A:TUNNEL.COM` | Start, stop, or inspect managed `cloudflared` quick share tunnel & QR link (`0x20`) |
 | `REC [ON\|OFF\|STATUS]` | `A:REC.COM` | Start, stop, or inspect zero-reencode local `.ts` broadcast recording (`0x18..0x1A`) |
 | `PIP [TL\|TR\|BL\|BR] [S\|M\|L]` | `A:PIP.COM` | Configure webcam PiP corner and size (`0x1B`), or read latched port `0x4C` state |
 | `PROBE` | `A:PROBE.COM` | Run bounded 4-POP YouTube TLS RTT preflight via BIOS command `0x1C` |
@@ -94,7 +97,7 @@ betterconnect exec STATUS  # Run one Drive A: .COM binary against the live media
 
 ### Z80 BIOS I/O Port Map (`0x40..0x4C`)
 
-- `0x40` (`OUT`): `PORT_BC_CMD` (`0x01..0x1D`, including `0x18` `REC_START`, `0x19` `REC_STOP`, `0x1A` `REC_STATUS`, `0x1B` `PIP_LAYOUT`, `0x1C` `PROBE`, `0x1D` `RESTORE_WINDOW`)
+- `0x40` (`OUT`): `PORT_BC_CMD` (`0x01..0x20`, including `0x18..0x1A` `REC_*`, `0x1B` `PIP_LAYOUT`, `0x1C` `PROBE`, `0x1D` `RESTORE_WINDOW`, `0x1E` `LIVE_UPLOAD`, `0x1F` `CLIP`, `0x20` `TUNNEL`)
 - `0x41` (`IN`): `PORT_BC_STATUS` (`LIVE`, `SHIELD`, `MIC`, `DESK`, `CAM`, `PRIMARY_OK`, `BACKUP_OK`, `GUARD_TRIP`)
 - `0x42..0x47` (`IN`): `PORT_BC_FPS`, `PORT_BC_KBPS_LO/HI`, `PORT_BC_DROPPED`, `PORT_BC_TRANSPORT`, `PORT_BC_AUDIO_PEAK`
 - `0x48` (`IN`) / `0x49` (`OUT`) / `0x4A` (`OUT`): `PORT_BC_RESP_BYTE`, `PORT_BC_ARG_BYTE`, `PORT_BC_LATCH_DMA`
@@ -120,7 +123,7 @@ Default patterns cover password managers (`keepassxc`, `1password`, `bitwarden`,
 make test
 ```
 
-Runs the complete test suite across all 5 modules (`tests/test_z80_cpm.py`, `tests/test_transport_and_guard.py`, `tests/test_media_pipeline.py`, `tests/test_security_and_server.py`, and `tests/test_betterconnect_app.py`), compiling `bin/cpm-kernel` with `-std=c99 -O2 -Wall -Wextra -Werror -pedantic` and assembling all 14 Drive `A:` `.COM` binaries.
+Runs the complete test suite across all 7 modules (`tests/test_z80_cpm.py`, `tests/test_transport_and_guard.py`, `tests/test_media_pipeline.py`, `tests/test_security_and_server.py`, `tests/test_betterconnect_app.py`, `tests/test_upload_live_integration.py`, `tests/test_phase1_studio_loop.py`, and `tests/test_acceptance_e2e.py`), compiling `bin/cpm-kernel` with `-std=c99 -O2 -Wall -Wextra -Werror -pedantic` and assembling all 16 Drive `A:` `.COM` binaries.
 
 - Intel VA-API hardware offload requires `intel-media-va-driver` on the host; when unavailable, BetterConnect uses multi-threaded `x264enc` (`superfast`, `zerolatency`, CBR) at `1920x1080` `30 fps`.
 - YouTube requires one-time channel verification (plus a 24-hour activation period on new channels) before accepting live RTMP/HLS ingest.

@@ -58,13 +58,13 @@
               <span class="glass-dot" id="hud-dot"></span>
               <span id="hud-spec-text">1920x1080 &middot; 30 FPS</span>
             </div>
+            <div class="glass-pill glass-pill-pink hidden" id="hud-uptime-pill">ON AIR &middot; 00:00:00</div>
             <div class="glass-pill" id="hud-source-pill">
               <span id="hud-source-text">Obsidian Standby Canvas</span>
             </div>
           </div>
           <div class="monitor-hud-bottom">
             <div class="glass-pill glass-pill-pink hidden" id="hud-shield-pill">PRIVACY SHIELD ACTIVE &middot; F12 TO RESUME</div>
-            <div class="glass-pill hidden" id="hud-uptime-pill">ON AIR &middot; 00:00:00</div>
           </div>
         </div>
 
@@ -88,6 +88,7 @@
 
           <div class="deck-group deck-utility-group">
             <button id="btn-rec" class="deck-btn deck-btn-rec" type="button">Record .ts</button>
+            <button id="btn-clip-30s" class="deck-btn deck-btn-clip" type="button" title="Clip last 30 seconds to Upload VOD">Clip 30s</button>
             <button id="btn-shield" class="deck-btn deck-btn-pink" type="button">Shield &middot; F12</button>
           </div>
         </div>
@@ -162,6 +163,7 @@
           <div class="seg-control" role="tablist" aria-label="Studio sections">
             <button class="seg-btn" role="tab" data-tab="connect" aria-selected="true" type="button">Connect</button>
             <button class="seg-btn" role="tab" data-tab="studio" aria-selected="false" type="button">Studio</button>
+            <button class="seg-btn" role="tab" data-tab="chat" aria-selected="false" type="button">Chat</button>
             <button class="seg-btn" role="tab" data-tab="cpm" aria-selected="false" type="button">CP/M</button>
           </div>
         </div>
@@ -204,6 +206,20 @@
               </div>
               <progress class="pop-progress" id="bar-upload" max="100" value="0" aria-label="Upload ingest connection quality"></progress>
               <span class="pop-host" id="lbl-upload-watch">Click Go Live to stream directly on Upload</span>
+              <div class="upload-share-row">
+                <button id="btn-toggle-tunnel" class="chip-btn" type="button">Share Tunnel</button>
+                <button id="btn-toggle-qr" class="chip-btn" type="button">QR Code</button>
+                <button id="btn-copy-share" class="chip-btn" type="button">Copy Link</button>
+                <span id="lbl-clip-badge" class="mono-tag hidden">CLIP READY</span>
+              </div>
+              <div id="upload-qr-drawer" class="qr-drawer hidden">
+                <img id="img-upload-qr" class="qr-img" width="132" height="132" alt="Broadcast share QR code">
+                <div class="qr-meta">
+                  <span class="field-label">Scan to Watch on Upload</span>
+                  <span id="lbl-share-url" class="pop-host"></span>
+                  <span id="lbl-tunnel-state" class="field-hint">Tunnel stopped (LAN / localhost)</span>
+                </div>
+              </div>
             </div>
 
             <div class="field-group">
@@ -227,7 +243,7 @@
               </div>
               <input id="input-upload-url" class="studio-input mono-input" type="text" placeholder="Upload server address (e.g. 127.0.0.1:8800)" aria-label="Upload server URL">
               <div id="upload-link-key-row" class="input-action-row">
-                <input id="input-upload-key" class="studio-input" type="password" autocomplete="off" placeholder="Paste Upload API Key (upl_live_...)" aria-label="Upload API Key">
+                <input id="input-upload-key" class="studio-input" type="password" autocomplete="off" placeholder="API Key (upl_live_...) or Pair Code (XXXX-XX)" aria-label="Upload API Key or Pair Code">
                 <button id="btn-connect-upload" class="btn-pill btn-subtle-sm" type="button">Link 0600</button>
               </div>
               <div id="upload-link-reg-row" class="input-action-row hidden">
@@ -405,7 +421,33 @@
           </div>
         </section>
 
-        <!-- TAB 3: CP/M KERNEL & MONO AUDIT -->
+        <!-- TAB 3: LIVE CHAT & ON-AIR PIN -->
+        <section id="tab-chat" class="card panel-body hidden" role="tabpanel">
+          <div class="section-head">
+            <h3 class="section-title">Live Chat &amp; On-Air Pin</h3>
+            <span id="lbl-chat-status" class="mono-tag">STANDBY</span>
+          </div>
+
+          <div id="pinned-chat-card" class="pinned-chat-card hidden">
+            <div class="pinned-chat-head">
+              <span class="mono-tag is-live-tag">PINNED ON AIR</span>
+              <span id="lbl-pinned-author" class="pinned-author"></span>
+              <button id="btn-clear-pin" class="chip-btn" type="button">Clear Pin</button>
+            </div>
+            <p id="lbl-pinned-body" class="pinned-body"></p>
+          </div>
+
+          <div id="chat-feed" class="chat-feed" aria-live="polite">
+            <p class="chat-empty">Go Live on Upload to stream live viewer chat here and pin messages on-air.</p>
+          </div>
+
+          <div class="input-action-row chat-compose-row">
+            <input id="input-chat-msg" class="studio-input" type="text" maxlength="1000" placeholder="Reply in Upload live chat..." aria-label="Send live chat message">
+            <button id="btn-send-chat" class="btn-pill btn-subtle-sm" type="button">Send</button>
+          </div>
+        </section>
+
+        <!-- TAB 4: CP/M KERNEL & MONO AUDIT -->
         <section id="tab-cpm" class="card panel-body hidden" role="tabpanel">
           <div class="section-head">
             <h3 class="section-title">Z80 CP/M 2.2 Kernel &middot; Drive A:</h3>
@@ -415,17 +457,17 @@
           <div class="com-chips">
             <button class="chip-btn" data-cpm="DIR" type="button">DIR</button>
             <button class="chip-btn" data-cpm="STATUS" type="button">STATUS</button>
+            <button class="chip-btn" data-cpm="CLIP" type="button">CLIP</button>
+            <button class="chip-btn" data-cpm="TUNNEL STATUS" type="button">TUNNEL</button>
             <button class="chip-btn" data-cpm="AUDIT" type="button">AUDIT</button>
-            <button class="chip-btn" data-cpm="YT" type="button">YT</button>
             <button class="chip-btn" data-cpm="REC STATUS" type="button">REC</button>
             <button class="chip-btn" data-cpm="PIP" type="button">PIP</button>
-            <button class="chip-btn" data-cpm="PROBE" type="button">PROBE</button>
             <button class="chip-btn" data-cpm="HELP" type="button">HELP</button>
           </div>
 
           <div class="cpm-shell">
             <div class="cpm-shell-bar" aria-hidden="true">
-              <span>DRIVE A: &middot; 14 .COM BINARIES</span>
+              <span>DRIVE A: &middot; 16 .COM BINARIES</span>
               <span>BIOS 0x40..0x4C</span>
             </div>
             <pre id="cpm-log" class="cpm-terminal" aria-live="polite"></pre>

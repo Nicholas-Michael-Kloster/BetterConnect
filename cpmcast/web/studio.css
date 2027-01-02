@@ -533,6 +533,16 @@ html, body {
   font-weight: 600;
 }
 
+.deck-btn-clip {
+  border-color: var(--gem-blue-border);
+  color: var(--gem-blue-ink);
+}
+
+.deck-btn-clip.is-clipping {
+  background: var(--gem-blue-soft);
+  color: #FFFFFF;
+}
+
 .deck-btn-pink {
   background: var(--gem-pink-soft);
   border-color: var(--gem-pink-border);
@@ -812,10 +822,10 @@ html, body {
   color: #FFFFFF;
 }
 
-/* Rule-of-3 Segmented Control */
+/* Segmented Rail Control */
 .seg-control {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   width: 100%;
   gap: 4px;
   padding: 3px;
@@ -1010,6 +1020,173 @@ html, body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.upload-share-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.qr-drawer {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
+  padding: 9px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+}
+
+.qr-img {
+  width: 112px;
+  height: 112px;
+  display: block;
+  border-radius: 6px;
+  background: #FFFFFF;
+}
+
+.qr-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.qr-meta .field-hint {
+  text-align: left;
+}
+
+/* Live Chat & On-Air Pin Tab */
+.pinned-chat-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.16) 0%, rgba(236, 72, 153, 0.12) 100%);
+  border: 1px solid var(--gem-blue-border);
+}
+
+.pinned-chat-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.is-live-tag {
+  background: var(--gem-pink-soft);
+  border-color: var(--gem-pink-border);
+  color: #FFFFFF;
+}
+
+.pinned-author {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--ink);
+  margin-right: auto;
+}
+
+.pinned-body {
+  margin: 0;
+  font-size: 0.80rem;
+  color: #FFFFFF;
+  line-height: 1.4;
+}
+
+.chat-feed {
+  flex: 1 1 auto;
+  min-height: 200px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+  overflow-y: auto;
+}
+
+.chat-empty {
+  margin: auto 0;
+  text-align: center;
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+  padding: 20px 12px;
+}
+
+.chat-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 10px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+
+.chat-row.is-pinned {
+  border-color: var(--gem-pink-border);
+  background: rgba(236, 72, 153, 0.08);
+}
+
+.chat-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.chat-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.chat-author {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.chat-badge {
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+}
+
+.chat-badge-human {
+  background: var(--gem-blue-soft);
+  color: var(--gem-blue-ink);
+  border: 1px solid var(--gem-blue-border);
+}
+
+.chat-badge-ai {
+  background: var(--gem-pink-soft);
+  color: var(--gem-pink-ink);
+  border: 1px solid var(--gem-pink-border);
+}
+
+.chat-time {
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  color: var(--ink-muted);
+}
+
+.chat-msg-body {
+  margin: 0;
+  font-size: 0.79rem;
+  color: var(--ink-sec);
+  word-break: break-word;
 }
 
 .account-box {
@@ -1749,6 +1926,10 @@ html, body {
     width: 100%;
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .deck-utility-group {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
   .scene-row {

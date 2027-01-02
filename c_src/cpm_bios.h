@@ -85,7 +85,9 @@ enum bc_cmd_id {
     BC_CMD_PIP_LAYOUT     = 0x1B,
     BC_CMD_PROBE          = 0x1C,
     BC_CMD_RESTORE_WINDOW = 0x1D,
-    BC_CMD_LIVE_UPLOAD    = 0x1E
+    BC_CMD_LIVE_UPLOAD    = 0x1E,
+    BC_CMD_CLIP           = 0x1F,
+    BC_CMD_TUNNEL         = 0x20
 };
 
 #define CPM_RESP_MAX 8192u

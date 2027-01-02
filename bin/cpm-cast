@@ -85,7 +85,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         "privacy_audit": audit,
     }
     print(json.dumps(report, indent=2))
-    return 0 if (KERNEL_BIN.exists() and len(coms) >= 14 and not missing_gst) else 1
+    return 0 if (KERNEL_BIN.exists() and len(coms) >= 16 and not missing_gst) else 1
 
 
 def cmd_key(args: argparse.Namespace) -> int:
@@ -215,11 +215,11 @@ def main() -> int:
     sub.add_parser("app", help="Launch BetterConnect native GTK3 / WebKit2GTK Obsidian Studio application")
     sub.add_parser("deck", help="Alias for 'app': launch BetterConnect desktop application")
     sub.add_parser("probe", help="Test live TLS RTT to YouTube Primary + Backup RTMPS & HLS servers")
-    sub.add_parser("shell", help="Open interactive Z80 CP/M 2.2 A> terminal shell (14 Drive A: .COMs)")
+    sub.add_parser("shell", help="Open interactive Z80 CP/M 2.2 A> terminal shell (16 Drive A: .COMs)")
     sub.add_parser("daemon", help="Run headless PipeWire/GStreamer/YouTube Media Engine daemon")
     sub.add_parser(
         "doctor",
-        help="Verify C99 Z80 kernel, >=14 .COM binaries, GStreamer (appsink/jpegenc), encoder probe, PipeWire, YouTube TLS, and Mono privacy guard",
+        help="Verify C99 Z80 kernel, >=16 .COM binaries, GStreamer (appsink/jpegenc), encoder probe, PipeWire, YouTube TLS, and Mono privacy guard",
     )
 
     p_exec = sub.add_parser("exec", help="Execute one CP/M .COM command (e.g. 'STATUS', 'REC ON', 'PIP TL LG', 'PROBE', 'SHIELD ON')")

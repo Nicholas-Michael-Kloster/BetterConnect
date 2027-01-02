@@ -484,6 +484,12 @@ static void handle_local_fallback(cpm_env_t *env, uint8_t cmd_id, const char *cm
         case BC_CMD_RESTORE_WINDOW:
             set_resp(env, "BIOS[SIM]: RESTORE WINDOW REQUESTED (ATTACH MEDIA ENGINE FOR PORTAL)\r\n");
             break;
+        case BC_CMD_CLIP:
+            set_resp(env, "BIOS[SIM]: CLIP 30S REQUESTED (ATTACH MEDIA ENGINE FOR GOP RING BUFFER)\r\n");
+            break;
+        case BC_CMD_TUNNEL:
+            set_resp(env, "BIOS[SIM]: TUNNEL OFFLINE (ATTACH MEDIA ENGINE FOR CLOUDFLARED SHARE LINK)\r\n");
+            break;
         default: {
             char buf[384];
             snprintf(buf, sizeof(buf), "BIOS[OFFLINE]: %s (%.240s)\r\n", cmd_name, env->arg_buf);
@@ -567,6 +573,8 @@ static const char *cmd_id_to_name(uint8_t cmd_id) {
         case BC_CMD_PROBE: return "probe";
         case BC_CMD_RESTORE_WINDOW: return "restore_window";
         case BC_CMD_LIVE_UPLOAD: return "live_upload";
+        case BC_CMD_CLIP: return "clip_30s";
+        case BC_CMD_TUNNEL: return "tunnel";
         default: return "unknown";
     }
 }

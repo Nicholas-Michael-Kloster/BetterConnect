@@ -6,8 +6,11 @@
   const params = new URLSearchParams(window.location.search);
   const TOKEN = params.get("t") || "";
   let selectedProto = "upload";
+  let activeTab = "connect";
   let lastState = null;
   let lastHistory = null;
+  let lastQrShareUrl = "";
+  let lastChatSignature = "";
   let toastTimer = null;
   let mjpegRetryCount = 0;
   let mjpegRetryTimer = null;
@@ -306,6 +309,99 @@
       const isLiveUpload = Boolean(eng.live && eng.transport_mode === "upload");
       openBtn.textContent = isLiveUpload ? "Watch Live" : "Open Upload";
       openBtn.classList.toggle("is-live-chip", isLiveUpload);
+    }
+
+    // Tunnel, QR & Clip status
+    const tunnel = eng.tunnel || {};
+    const btnTunnel = $("btn-toggle-tunnel");
+    if (btnTunnel) {
+      if (tunnel.active) {
+        btnTunnel.textContent = "Stop Tunnel";
+        btnTunnel.classList.add("is-live-chip");
+      } else if (tunnel.state === "starting") {
+        btnTunnel.textContent = "Starting...";
+        btnTunnel.classList.remove("is-live-chip");
+      } else {
+        btnTunnel.textContent = "Share Tunnel";
+        btnTunnel.classList.remove("is-live-chip");
+      }
+    }
+
+    const shareUrl = eng.share_url || eng.upload_watch_url || eng.upload_base_url || "";
+    const shareLbl = $("lbl-share-url");
+    if (shareLbl) shareLbl.textContent = shareUrl;
+
+    const tunLbl = $("lbl-tunnel-state");
+    if (tunLbl) {
+      if (tunnel.active) {
+        tunLbl.textContent = `Public cloudflared tunnel active (${fmtDuration(tunnel.uptime_sec)})`;
+      } else if (tunnel.error) {
+        tunLbl.textContent = tunnel.error;
+      } else if (tunnel.available === false) {
+        tunLbl.textContent = "cloudflared not installed (local LAN URL)";
+      } else {
+        tunLbl.textContent = "Tunnel stopped (local Upload URL)";
+      }
+    }
+
+    const qrDrawer = $("upload-qr-drawer");
+    const qrImg = $("img-upload-qr");
+    if (qrDrawer && qrImg && !qrDrawer.classList.contains("hidden") && shareUrl && shareUrl !== lastQrShareUrl) {
+      lastQrShareUrl = shareUrl;
+      qrImg.src = `/api/upload/qr.svg?t=${encodeURIComponent(TOKEN)}&v=${Date.now()}`;
+    }
+
+    const clipBadge = $("lbl-clip-badge");
+    if (clipBadge) {
+      const cState = eng.clip_status || "idle";
+      if (cState === "uploading") {
+        clipBadge.textContent = "CLIP UPLOADING...";
+        clipBadge.classList.remove("hidden");
+      } else if (cState === "ready" && eng.clip_count > 0) {
+        clipBadge.textContent = `CLIPS: ${eng.clip_count}`;
+        clipBadge.classList.remove("hidden");
+      } else {
+        clipBadge.classList.add("hidden");
+      }
+    }
+
+    const btnClip = $("btn-clip-30s");
+    if (btnClip) {
+      const bufSec = Number(eng.clip_buffer_sec || 0);
+      if (eng.clip_status === "uploading") {
+        btnClip.textContent = "Clipping...";
+        btnClip.classList.add("is-clipping");
+      } else {
+        btnClip.textContent = bufSec >= 3 ? `Clip ${Math.min(30, Math.round(bufSec))}s` : "Clip 30s";
+        btnClip.classList.remove("is-clipping");
+      }
+    }
+
+    // Chat status & Pinned On-Air card sync
+    const chatSt = $("lbl-chat-status");
+    if (chatSt) {
+      if (eng.live && eng.transport_mode === "upload") {
+        chatSt.textContent = handle ? `LIVE · @${handle}` : "LIVE CHAT";
+      } else if (eng.upload_last_stream_id) {
+        chatSt.textContent = "LAST STREAM";
+      } else {
+        chatSt.textContent = "STANDBY";
+      }
+    }
+
+    const pinCard = $("pinned-chat-card");
+    const pinAuthor = $("lbl-pinned-author");
+    const pinBody = $("lbl-pinned-body");
+    if (pinCard && pinAuthor && pinBody) {
+      const pin = eng.pinned_chat;
+      if (pin && pin.body) {
+        pinCard.classList.remove("hidden");
+        const tag = pin.creator_type === "ai" ? "[AI]" : "[HUMAN]";
+        pinAuthor.textContent = `${tag} @${pin.handle || pin.author || "viewer"}`;
+        pinBody.textContent = pin.body;
+      } else {
+        pinCard.classList.add("hidden");
+      }
     }
 
     const urlInput = $("input-upload-url");
@@ -636,17 +732,112 @@
     if (eng.history) drawSparkline(eng.history);
   }
 
+  function renderChatFeed(messages, pinned) {
+    const feed = $("chat-feed");
+    if (!feed) return;
+    const pinnedBody = pinned && pinned.body ? pinned.body : "";
+    const sig = JSON.stringify((messages || []).map((m) => [m.id, m.body])) + "|" + pinnedBody;
+    if (sig === lastChatSignature) return;
+    lastChatSignature = sig;
+
+    while (feed.firstChild) feed.removeChild(feed.firstChild);
+    if (!messages || messages.length === 0) {
+      const p = document.createElement("p");
+      p.className = "chat-empty";
+      p.textContent = "No live chat messages yet. Send a message below or share your Upload watch link.";
+      feed.appendChild(p);
+      return;
+    }
+
+    messages.forEach((m) => {
+      const row = document.createElement("div");
+      row.className = "chat-row";
+      const isPinned = Boolean(pinned && pinned.body === m.body && pinned.handle === m.creator_handle);
+      if (isPinned) row.classList.add("is-pinned");
+
+      const head = document.createElement("div");
+      head.className = "chat-row-head";
+
+      const meta = document.createElement("div");
+      meta.className = "chat-row-meta";
+
+      const author = document.createElement("span");
+      author.className = "chat-author";
+      author.textContent = `@${m.creator_handle || "viewer"}`;
+      meta.appendChild(author);
+
+      const badge = document.createElement("span");
+      badge.className = m.creator_type === "ai" ? "chat-badge chat-badge-ai" : "chat-badge chat-badge-human";
+      badge.textContent = m.creator_type === "ai" ? "AI" : "HUMAN";
+      meta.appendChild(badge);
+
+      if (m.offset_sec !== null && m.offset_sec !== undefined) {
+        const ts = document.createElement("span");
+        ts.className = "chat-time";
+        ts.textContent = `@${fmtDuration(m.offset_sec)}`;
+        meta.appendChild(ts);
+      }
+
+      const pinBtn = document.createElement("button");
+      pinBtn.type = "button";
+      pinBtn.className = isPinned ? "chip-btn is-live-chip" : "chip-btn";
+      pinBtn.textContent = isPinned ? "Pinned" : "Pin On-Air";
+      pinBtn.addEventListener("click", () => {
+        if (isPinned) {
+          studioAction("clear_pin_chat");
+        } else {
+          studioAction("pin_chat", {
+            author: m.creator_display_name || m.creator_handle || "viewer",
+            handle: m.creator_handle || "viewer",
+            creator_type: m.creator_type || "human",
+            body: m.body || "",
+          });
+        }
+      });
+
+      head.appendChild(meta);
+      head.appendChild(pinBtn);
+
+      const body = document.createElement("p");
+      body.className = "chat-msg-body";
+      body.textContent = m.body || "";
+
+      row.appendChild(head);
+      row.appendChild(body);
+      feed.appendChild(row);
+    });
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  async function refreshUploadChat() {
+    const eng = lastState && lastState.engine ? lastState.engine : {};
+    const sid = eng.upload_stream_id || eng.upload_last_stream_id || "";
+    if (!sid) return;
+    try {
+      const res = await apiGet(`/api/upload/chat?stream_id=${encodeURIComponent(sid)}`);
+      if (res.stale) return;
+      renderChatFeed(res.messages || [], eng.pinned_chat || null);
+    } catch (_err) {
+      // Quietly ignore transient poll errors while offline
+    }
+  }
+
   function selectTab(target) {
+    activeTab = target;
     const btns = document.querySelectorAll(".seg-btn");
     const panels = {
       connect: $("tab-connect"),
       studio: $("tab-studio"),
+      chat: $("tab-chat"),
       cpm: $("tab-cpm"),
     };
     btns.forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === target)));
     Object.entries(panels).forEach(([k, el]) => {
       if (el) el.classList.toggle("hidden", k !== target);
     });
+    if (target === "chat") {
+      refreshUploadChat();
+    }
   }
 
   function initTabs() {
@@ -687,6 +878,97 @@
       $("btn-failover").addEventListener("click", () => runCpm("YT FAILOVER"));
     }
     $("btn-rec").addEventListener("click", () => studioAction("rec_toggle"));
+
+    const btnClip30 = $("btn-clip-30s");
+    if (btnClip30) {
+      btnClip30.addEventListener("click", async () => {
+        showToast("Capturing last 30s GOP highlight clip...");
+        try {
+          const res = await apiPost("/api/upload/clip", {});
+          if (res.state) applyState(res.state);
+          showToast(res.message || "30s highlight clip captured");
+        } catch (err) {
+          showToast(`Clip error: ${err.message || err}`);
+        }
+      });
+    }
+
+    const btnTunnel = $("btn-toggle-tunnel");
+    if (btnTunnel) {
+      btnTunnel.addEventListener("click", async () => {
+        const active = Boolean(lastState && lastState.engine && lastState.engine.tunnel && lastState.engine.tunnel.active);
+        const action = active ? "stop" : "start";
+        showToast(active ? "Stopping public share tunnel..." : "Starting cloudflared public tunnel...");
+        try {
+          const res = await apiPost("/api/upload/tunnel", { action });
+          if (res.state) applyState(res.state);
+          lastQrShareUrl = "";
+          showToast(res.message || "Tunnel updated");
+        } catch (err) {
+          showToast(`Tunnel error: ${err.message || err}`);
+        }
+      });
+    }
+
+    const btnQr = $("btn-toggle-qr");
+    const qrDrawer = $("upload-qr-drawer");
+    const qrImg = $("img-upload-qr");
+    if (btnQr && qrDrawer && qrImg) {
+      btnQr.addEventListener("click", () => {
+        const willShow = qrDrawer.classList.contains("hidden");
+        qrDrawer.classList.toggle("hidden", !willShow);
+        btnQr.classList.toggle("active", willShow);
+        if (willShow) {
+          lastQrShareUrl = "";
+          qrImg.src = `/api/upload/qr.svg?t=${encodeURIComponent(TOKEN)}&v=${Date.now()}`;
+        }
+      });
+    }
+
+    const btnCopyShare = $("btn-copy-share");
+    if (btnCopyShare) {
+      btnCopyShare.addEventListener("click", () => {
+        const url = (lastState && lastState.engine && lastState.engine.share_url) || "";
+        if (!url) {
+          showToast("No share link available yet");
+          return;
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(url).catch(() => {});
+        }
+        showToast(`Copied share link: ${url}`);
+      });
+    }
+
+    const btnClearPin = $("btn-clear-pin");
+    if (btnClearPin) {
+      btnClearPin.addEventListener("click", () => studioAction("clear_pin_chat"));
+    }
+
+    const sendChatMsg = async () => {
+      const inp = $("input-chat-msg");
+      const text = (inp?.value || "").trim();
+      if (!text) return;
+      try {
+        await apiPost("/api/upload/chat", { body: text });
+        if (inp) inp.value = "";
+        lastChatSignature = "";
+        await refreshUploadChat();
+      } catch (err) {
+        showToast(`Chat error: ${err.message || err}`);
+      }
+    };
+    const btnSendChat = $("btn-send-chat");
+    const inpChatMsg = $("input-chat-msg");
+    if (btnSendChat) btnSendChat.addEventListener("click", sendChatMsg);
+    if (inpChatMsg) {
+      inpChatMsg.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          sendChatMsg();
+        }
+      });
+    }
 
     document.querySelectorAll(".scene-btn").forEach((b) => {
       b.addEventListener("click", () => studioAction("scene", { scene: b.dataset.scene }));
@@ -931,7 +1213,7 @@
       }
     });
 
-    // Keyboard shortcuts: F12 Privacy Shield, Ctrl+1/2/3 Tabs
+    // Keyboard shortcuts: F12 Privacy Shield, Ctrl+1/2/3/4 Tabs
     window.addEventListener("keydown", (e) => {
       if (e.key === "F12") {
         e.preventDefault();
@@ -939,15 +1221,21 @@
       } else if (e.ctrlKey && !e.shiftKey && !e.altKey) {
         if (e.key === "1") { e.preventDefault(); selectTab("connect"); }
         else if (e.key === "2") { e.preventDefault(); selectTab("studio"); }
-        else if (e.key === "3") { e.preventDefault(); selectTab("cpm"); }
+        else if (e.key === "3") { e.preventDefault(); selectTab("chat"); }
+        else if (e.key === "4") { e.preventDefault(); selectTab("cpm"); }
       }
     });
   }
 
+  let pollTick = 0;
   async function pollLoop() {
     try {
       const state = await apiGet("/api/state");
       applyState(state);
+      pollTick += 1;
+      if (pollTick % 5 === 0 && (activeTab === "chat" || (state.engine && state.engine.live && state.engine.transport_mode === "upload"))) {
+        refreshUploadChat();
+      }
     } catch (err) {
       showAlert(`Telemetry poll error: ${err && err.message ? err.message : err}`);
     }
