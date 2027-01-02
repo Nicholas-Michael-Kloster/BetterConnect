@@ -687,6 +687,9 @@
     $("chk-desk").checked = Boolean(eng.desktop);
     $("chk-cam").checked = Boolean(eng.camera);
     $("chk-hud").checked = Boolean(eng.show_overlay);
+    if ($("input-overlay") && document.activeElement !== $("input-overlay") && eng.overlay_text) {
+      $("input-overlay").value = eng.overlay_text;
+    }
 
     const mg = Math.round((eng.mic_gain ?? 1.0) * 100);
     const dg = Math.round((eng.desk_gain ?? 1.0) * 100);
@@ -703,6 +706,11 @@
 
     $("vu-fill").value = Math.max(0, Math.min(100, eng.audio_peak || 0));
     $("vu-text").textContent = `${Number(eng.audio_peak_db ?? -60).toFixed(1)} dB`;
+    if ($("vu-mic-fill")) $("vu-mic-fill").value = Math.max(0, Math.min(100, eng.mic_peak || 0));
+    if ($("vu-desk-fill")) $("vu-desk-fill").value = Math.max(0, Math.min(100, eng.desk_peak || 0));
+    if ($("chk-mic-dsp") && typeof eng.mic_dsp_enabled === "boolean") {
+      $("chk-mic-dsp").checked = eng.mic_dsp_enabled;
+    }
 
     const led = $("lbl-cam-led");
     led.textContent = eng.camera_led_on ? "LED LIVE" : "LED OFF";
@@ -1171,6 +1179,52 @@
       await runCpm("MIXER SILENT");
       await runCpm("MIXER MIC ON");
     });
+    if ($("btn-preset-cosmos")) {
+      $("btn-preset-cosmos").addEventListener("click", () => studioAction("preset_cosmos"));
+    }
+    if ($("chk-mic-dsp")) {
+      $("chk-mic-dsp").addEventListener("change", (e) => studioAction("set_dsp", { enabled: Boolean(e.target.checked), hpf_hz: 80 }));
+    }
+
+    async function loadMediaDevices() {
+      try {
+        const res = await apiGet("/api/devices");
+        const fillDev = (id, list, active, fallbackLabel) => {
+          const sel = $(id);
+          if (!sel) return;
+          sel.textContent = "";
+          const items = (list && list.length) ? list : [{ id: active || "", label: fallbackLabel }];
+          items.forEach((d) => {
+            const opt = document.createElement("option");
+            opt.value = d.id;
+            opt.textContent = d.label;
+            sel.appendChild(opt);
+          });
+          if (active) sel.value = active;
+        };
+        fillDev("sel-mic-device", res.mic_devices, res.active_mic, "Default PipeWire Mic");
+        fillDev("sel-desk-device", res.desktop_devices, res.active_desktop, "Default Desktop Monitor");
+        fillDev("sel-cam-device", res.camera_devices, res.active_camera, "/dev/video0");
+      } catch (_err) {
+        // Ignore transient probe errors
+      }
+    }
+    if ($("btn-refresh-devices")) {
+      $("btn-refresh-devices").addEventListener("click", async () => {
+        await loadMediaDevices();
+        showToast("Refreshed PipeWire & V4L2 device list");
+      });
+    }
+    if ($("sel-mic-device")) {
+      $("sel-mic-device").addEventListener("change", (e) => studioAction("set_devices", { mic_device: e.target.value }));
+    }
+    if ($("sel-desk-device")) {
+      $("sel-desk-device").addEventListener("change", (e) => studioAction("set_devices", { desktop_device: e.target.value }));
+    }
+    if ($("sel-cam-device")) {
+      $("sel-cam-device").addEventListener("change", (e) => studioAction("set_devices", { camera_device: e.target.value }));
+    }
+    loadMediaDevices();
 
     document.querySelectorAll(".pad-cell").forEach((b) => {
       b.addEventListener("click", () => studioAction("pip_layout", { corner: b.dataset.corner }));

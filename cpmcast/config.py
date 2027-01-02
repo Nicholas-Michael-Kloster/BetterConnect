@@ -31,6 +31,9 @@ class BroadcastConfig:
     mic_device: str = ""
     desktop_monitor_device: str = ""
     camera_device: str = "/dev/video0"
+    mic_dsp_enabled: bool = True
+    mic_hpf_hz: int = 80
+    scene_crossfade_ms: int = 200
     backup_ingest_enabled: bool = True
     auto_dnd: bool = True
     auto_guard_shield: bool = True
@@ -157,6 +160,78 @@ def detect_pipewire_audio_devices() -> Tuple[str, str]:
             pass
 
     return _pick_audio_devices(sources, monitors)
+
+
+def list_media_devices() -> Dict[str, List[Dict[str, str]]]:
+    """Enumerate live PipeWire/PulseAudio microphones, desktop monitors, and V4L2 cameras."""
+    mics: List[Dict[str, str]] = []
+    desks: List[Dict[str, str]] = []
+    cams: List[Dict[str, str]] = []
+    seen_mics: set[str] = set()
+    seen_desks: set[str] = set()
+
+    try:
+        raw = subprocess.check_output(["pw-dump"], text=True, timeout=3)
+        nodes = json.loads(raw)
+        if isinstance(nodes, list):
+            for obj in nodes:
+                props = (obj.get("info") or {}).get("props") or {}
+                mc = str(props.get("media.class", ""))
+                nname = str(props.get("node.name", "")).strip()
+                desc = str(props.get("node.description") or props.get("node.nick") or nname).strip()
+                if not nname:
+                    continue
+                if mc == "Audio/Source" and not nname.endswith(".monitor") and props.get("device.class") != "monitor":
+                    if nname not in seen_mics:
+                        seen_mics.add(nname)
+                        mics.append({"id": nname, "label": desc[:56]})
+                elif mc == "Audio/Sink":
+                    mon = f"{nname}.monitor"
+                    if mon not in seen_desks:
+                        seen_desks.add(mon)
+                        desks.append({"id": mon, "label": f"{desc[:46]} (Monitor)"})
+    except Exception:
+        pass
+
+    if not mics or not desks:
+        try:
+            pactl_out = subprocess.check_output(["pactl", "list", "short", "sources"], text=True, timeout=3)
+            for line in pactl_out.splitlines():
+                parts = line.split()
+                if len(parts) < 2:
+                    continue
+                sname = parts[1].strip()
+                if not sname:
+                    continue
+                if sname.endswith(".monitor"):
+                    if sname not in seen_desks:
+                        seen_desks.add(sname)
+                        desks.append({"id": sname, "label": sname[:56]})
+                elif sname not in seen_mics:
+                    seen_mics.add(sname)
+                    mics.append({"id": sname, "label": sname[:56]})
+        except Exception:
+            pass
+
+    for dev in sorted(Path("/dev").glob("video*")):
+        dev_str = str(dev)
+        vname = dev.name
+        label = dev_str
+        sys_name = Path("/sys/class/video4linux") / vname / "name"
+        try:
+            if sys_name.is_file():
+                lbl = sys_name.read_text(encoding="utf-8", errors="ignore").strip()
+                if lbl:
+                    label = f"{lbl[:40]} ({vname})"
+        except Exception:
+            pass
+        cams.append({"id": dev_str, "label": label})
+
+    return {
+        "mic_devices": mics[:24],
+        "desktop_devices": desks[:24],
+        "camera_devices": cams[:16],
+    }
 
 
 def load_config(config_dir: Path = CONFIG_DIR) -> BroadcastConfig:

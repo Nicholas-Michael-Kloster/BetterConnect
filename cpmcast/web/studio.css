@@ -1828,6 +1828,45 @@ html, body {
   pointer-events: none;
 }
 
+/* ===== Per-Channel Mini Meters, Voice DSP & Device Switcher ===== */
+.ch-vu-progress {
+  width: 100%;
+  height: 4px;
+  margin-top: 4px;
+  appearance: none;
+  -webkit-appearance: none;
+  border: none;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  display: block;
+}
+.ch-vu-progress::-webkit-progress-bar { background: rgba(255, 255, 255, 0.08); border-radius: 999px; }
+.ch-vu-progress::-webkit-progress-value { background: linear-gradient(90deg, #3B82F6, #EC4899); border-radius: 999px; }
+.dsp-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0;
+}
+.device-routing-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 2px;
+}
+.device-routing-grid .studio-select {
+  width: 100%;
+  min-width: 0;
+  font-size: 0.71rem;
+  padding: 4px 7px;
+}
+#tab-studio { gap: 8px; }
+#tab-studio .mixer-channel { padding: 8px 11px; gap: 5px; }
+#tab-studio .vu-card { padding: 7px 10px; gap: 4px; }
+#tab-studio .divider { margin: 1px 0; }
+
 /* ===== Responsive Tablet & Narrow Split-Screen Breakpoint (<= 1024px) ===== */
 @media (max-width: 1024px) {
   html, body {
@@ -1949,6 +1988,7 @@ html, body {
   }
 
   .transport-badges { grid-template-columns: minmax(0, 1fr); }
+  .device-routing-grid { grid-template-columns: minmax(0, 1fr); }
   .pop-grid { grid-template-columns: minmax(0, 1fr); }
 
   .seg-track.proto-choice-row {

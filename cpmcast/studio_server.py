@@ -202,6 +202,15 @@ class BetterConnectStudioServer:
                     self._send_json(200, server_ref.build_state_payload())
                     return
 
+                if path == "/api/devices":
+                    devs = (
+                        server_ref.engine.list_devices()
+                        if hasattr(server_ref.engine, "list_devices")
+                        else {"mic_devices": [], "desktop_devices": [], "camera_devices": []}
+                    )
+                    self._send_json(200, {"ok": True, **devs})
+                    return
+
                 if path == "/api/upload/chat":
                     qs = urllib.parse.parse_qs(parsed.query)
                     sid = (qs.get("stream_id", [""])[0] or "").strip() or None
@@ -644,6 +653,23 @@ class BetterConnectStudioServer:
         if action == "desk_gain":
             val = _parse_finite_float(body.get("value", 1.0), "desk_gain")
             return self.engine.set_desk_gain(val)
+        if action == "set_dsp":
+            en = body.get("enabled")
+            if en is not None and not isinstance(en, bool):
+                raise ValueError("invalid_dsp_enabled")
+            hz = body.get("hpf_hz")
+            hz_int = _parse_int(hz, "hpf_hz") if hz is not None else None
+            return self.engine.set_audio_dsp(enabled=en, hpf_hz=hz_int)
+        if action == "set_devices":
+            mic_d = body.get("mic_device")
+            desk_d = body.get("desktop_device")
+            cam_d = body.get("camera_device")
+            for k, v in (("mic_device", mic_d), ("desktop_device", desk_d), ("camera_device", cam_d)):
+                if v is not None and not isinstance(v, str):
+                    raise ValueError(f"invalid_{k}")
+            return self.engine.set_media_devices(mic_device=mic_d, desktop_device=desk_d, camera_device=cam_d)
+        if action == "preset_cosmos":
+            return self.engine.apply_cosmos_preset()
         if action == "pip_layout":
             corner = body.get("corner")
             size_key = body.get("size")

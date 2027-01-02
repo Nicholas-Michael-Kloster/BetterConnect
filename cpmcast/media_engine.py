@@ -27,6 +27,7 @@ from .config import (
     CONFIG_DIR,
     DEFAULT_IPC_SOCK,
     BroadcastConfig,
+    list_media_devices,
     load_config,
     load_stream_key,
     save_config,
@@ -342,6 +343,16 @@ class BroadcastMediaEngine:
         self.show_overlay: bool = self.cfg.show_overlay
         self.audio_peak_pct: int = 0
         self.audio_peak_db: float = -60.0
+        self.mic_peak_pct: int = 0
+        self.mic_peak_db: float = -60.0
+        self.desk_peak_pct: int = 0
+        self.desk_peak_db: float = -60.0
+        self.mic_dsp_enabled: bool = bool(getattr(self.cfg, "mic_dsp_enabled", True))
+        self.mic_hpf_hz: int = int(getattr(self.cfg, "mic_hpf_hz", 80))
+        self.scene_crossfade_ms: int = int(getattr(self.cfg, "scene_crossfade_ms", 200))
+        self._fade_gen: int = 0
+        self._fade_lock = threading.Lock()
+        self._flv_dts_corrections: int = 0
         self.screen_attached: bool = False
         self.screen_label: str = "Obsidian Standby Canvas"
         self.dropped_frames: int = 0
@@ -428,6 +439,11 @@ class BroadcastMediaEngine:
         self._screen_pad: Optional[Gst.Pad] = None
         self._mic_vol: Optional[Gst.Element] = None
         self._desk_vol: Optional[Gst.Element] = None
+        self._mic_src: Optional[Gst.Element] = None
+        self._desk_src: Optional[Gst.Element] = None
+        self._mic_hpf: Optional[Gst.Element] = None
+        self._mic_dyn: Optional[Gst.Element] = None
+        self._amix: Optional[Gst.Element] = None
 
         self._ipc_sock: Optional[socket.socket] = None
         self._ipc_stop = threading.Event()
@@ -585,6 +601,8 @@ class BroadcastMediaEngine:
             v_enc = Gst.ElementFactory.make(self.encoder_backend, "v_enc")
             if v_enc.find_property("bitrate") is not None:
                 v_enc.set_property("bitrate", int(self.cfg.bitrate_kbps))
+            if v_enc.find_property("b-frames") is not None:
+                v_enc.set_property("b-frames", 0)
             if v_enc.find_property("key-int-max") is not None:
                 v_enc.set_property("key-int-max", int(fps * 2))
             elif v_enc.find_property("keyframe-period") is not None:
@@ -596,11 +614,12 @@ class BroadcastMediaEngine:
             v_enc.set_property("pass", 0)
             v_enc.set_property("speed-preset", "superfast")
             v_enc.set_property("tune", "zerolatency")
+            v_enc.set_property("bframes", 0)
             v_enc.set_property("threads", 4)
             v_enc.set_property("key-int-max", int(fps * 2))
             v_enc.set_property("vbv-buf-capacity", 2000)
             v_enc.set_property("aud", True)
-            v_enc.set_property("option-string", "scenecut=0:repeat-headers=1")
+            v_enc.set_property("option-string", "bframes=0:scenecut=0:repeat-headers=1")
             enc_chain = [v_enc]
         self._v_enc = v_enc
         self._x264_enc = v_enc
@@ -615,6 +634,7 @@ class BroadcastMediaEngine:
         amix = Gst.ElementFactory.make("audiomixer", "amix")
         amix.set_property("ignore-inactive-pads", True)
         amix.set_property("latency", 40_000_000)
+        self._amix = amix
 
         sil_src = Gst.ElementFactory.make("audiotestsrc", "sil_floor")
         sil_src.set_property("is-live", True)
@@ -662,6 +682,10 @@ class BroadcastMediaEngine:
         flv_aparse = Gst.ElementFactory.make("aacparse", "flv_aparse")
         flv_mux = Gst.ElementFactory.make("flvmux", "flv_mux")
         flv_mux.set_property("streamable", True)
+        if flv_mux.find_property("latency") is not None:
+            flv_mux.set_property("latency", 40_000_000)
+        self._install_monotonic_dts_probe(flv_vcaps.get_static_pad("src"))
+        self._install_monotonic_dts_probe(flv_aparse.get_static_pad("src"))
         flv_sink = Gst.ElementFactory.make("appsink", "flv_sink")
         flv_sink.set_property("emit-signals", True)
         flv_sink.set_property("sync", False)
@@ -1256,6 +1280,36 @@ class BroadcastMediaEngine:
                 self._jpeg_cond.wait(timeout=timeout_sec)
             return self._jpeg_seq, self._latest_jpeg
 
+    def _install_monotonic_dts_probe(self, pad: Optional[Gst.Pad]) -> None:
+        """Clamp out-of-order buffer DTS/PTS timestamps before flvmux to eliminate backwards-DTS warnings."""
+        if pad is None:
+            return
+        state = {"last_dts": -1}
+
+        def _probe(_p: Gst.Pad, info: Gst.PadProbeInfo) -> Gst.PadProbeReturn:
+            buf = info.get_buffer()
+            if buf is None:
+                return Gst.PadProbeReturn.OK
+            dts = buf.dts if buf.dts != Gst.CLOCK_TIME_NONE else buf.pts
+            if dts == Gst.CLOCK_TIME_NONE:
+                return Gst.PadProbeReturn.OK
+            prev = state["last_dts"]
+            if prev >= 0 and dts <= prev:
+                fixed = prev + 1_000_000  # +1 ms strictly monotonic step
+                wbuf = buf.make_writable() if not buf.is_writable() else buf
+                wbuf.dts = fixed
+                if wbuf.pts != Gst.CLOCK_TIME_NONE and wbuf.pts < fixed:
+                    wbuf.pts = fixed
+                info.set_buffer(wbuf)
+                state["last_dts"] = fixed
+                with self._hist_lock:
+                    self._flv_dts_corrections += 1
+            else:
+                state["last_dts"] = int(dts)
+            return Gst.PadProbeReturn.OK
+
+        pad.add_probe(Gst.PadProbeType.BUFFER, _probe)
+
     def _attach_pulse_audio(
         self,
         pipe: Gst.Pipeline,
@@ -1272,15 +1326,44 @@ class BroadcastMediaEngine:
             q.set_property("leaky", 2)
             conv = Gst.ElementFactory.make("audioconvert", f"{tag}_conv")
             res = Gst.ElementFactory.make("audioresample", f"{tag}_res")
-            caps = Gst.ElementFactory.make("capsfilter", f"{tag}_caps")
-            caps.set_property("caps", Gst.Caps.from_string("audio/x-raw,format=S16LE,rate=48000,channels=2"))
             vol = Gst.ElementFactory.make("volume", f"{tag}_vol")
             vol.set_property("mute", bool(mute))
-            vol.set_property("volume", 1.0)
-            for el in (src, q, conv, res, caps, vol):
+            vol.set_property("volume", self.mic_gain if tag == "mic" else self.desk_gain)
+            lvl = Gst.ElementFactory.make("level", f"{tag}_level")
+            lvl.set_property("interval", 100_000_000)
+            lvl.set_property("post-messages", True)
+
+            chain: List[Gst.Element] = [src, q, conv, res]
+            if tag == "mic":
+                hpf = Gst.ElementFactory.make("audiocheblimit", "mic_hpf")
+                dyn = Gst.ElementFactory.make("audiodynamic", "mic_dyn")
+                f32_caps = Gst.ElementFactory.make("capsfilter", "mic_f32_caps")
+                post_conv = Gst.ElementFactory.make("audioconvert", "mic_post_conv")
+                if hpf is not None and dyn is not None and f32_caps is not None and post_conv is not None:
+                    f32_caps.set_property("caps", Gst.Caps.from_string("audio/x-raw,format=F32LE,rate=48000,channels=2"))
+                    hpf.set_property("mode", "high-pass")
+                    hpf.set_property("cutoff", float(self.mic_hpf_hz if self.mic_dsp_enabled else 20.0))
+                    dyn.set_property("mode", "compressor")
+                    dyn.set_property("characteristics", "soft-clip")
+                    dyn.set_property("threshold", 0.38)
+                    dyn.set_property("ratio", 0.38 if self.mic_dsp_enabled else 1.0)
+                    self._mic_hpf = hpf
+                    self._mic_dyn = dyn
+                    chain.extend([f32_caps, hpf, dyn, post_conv])
+
+            caps = Gst.ElementFactory.make("capsfilter", f"{tag}_caps")
+            caps.set_property("caps", Gst.Caps.from_string("audio/x-raw,format=S16LE,rate=48000,channels=2"))
+            chain.extend([caps, vol, lvl])
+
+            for el in chain:
                 pipe.add(el)
-            assert src.link(q) and q.link(conv) and conv.link(res) and res.link(caps) and caps.link(vol)
-            assert vol.link(amix)
+            for a, b in zip(chain, chain[1:]):
+                assert a.link(b)
+            assert chain[-1].link(amix)
+            if tag == "mic":
+                self._mic_src = src
+            else:
+                self._desk_src = src
             return vol
         except Exception:
             return None
@@ -1486,9 +1569,17 @@ class BroadcastMediaEngine:
                 db = max(float(p) for p in peaks)
                 clamped_db = max(-60.0, min(0.0, db))
                 pct = int(max(0, min(100, round((clamped_db + 60.0) * (100.0 / 60.0)))))
+                src_name = msg.src.get_name() if msg.src is not None else "a_level"
                 with self._hist_lock:
-                    self.audio_peak_db = clamped_db
-                    self.audio_peak_pct = pct
+                    if src_name == "mic_level":
+                        self.mic_peak_db = clamped_db
+                        self.mic_peak_pct = pct
+                    elif src_name == "desk_level":
+                        self.desk_peak_db = clamped_db
+                        self.desk_peak_pct = pct
+                    else:
+                        self.audio_peak_db = clamped_db
+                        self.audio_peak_pct = pct
 
     def _on_bus_error(self, _bus, msg: Gst.Message) -> None:
         _err, _dbg = msg.parse_error()
@@ -1610,7 +1701,50 @@ class BroadcastMediaEngine:
             self._notify()
             return f"WAYLAND PORTAL ATTACHED: {label}\r\n"
 
+    def _cancel_crossfade(self) -> int:
+        with self._fade_lock:
+            self._fade_gen += 1
+            return self._fade_gen
+
+    def _animate_scene_crossfade(self, *, show_screen: bool, show_standby: bool) -> None:
+        """Run a smooth non-blocking alpha cross-fade (~200 ms) between Standby and Live scenes.
+
+        Never used for Privacy Shield (F12 stays strictly 1-frame instant!).
+        """
+        dur_ms = max(0, min(600, int(self.scene_crossfade_ms)))
+        gen = self._cancel_crossfade()
+        if dur_ms < 40 or self.headless:
+            return
+        steps = 5
+        step_s = (dur_ms / 1000.0) / steps
+
+        def _worker() -> None:
+            for i in range(1, steps + 1):
+                with self._fade_lock:
+                    if gen != self._fade_gen:
+                        return
+                t = i / float(steps)
+                eased = t * t * (3.0 - 2.0 * t)
+                with self._lock:
+                    if self.shield:
+                        return
+                with self._ovl_lock:
+                    if self._screen_pad is not None:
+                        _gst_set_property(self._screen_pad, "alpha", eased if show_screen else (1.0 - eased))
+                    if self._standby_ovl is not None:
+                        a_st = eased if show_standby else (1.0 - eased)
+                        _gst_set_property(self._standby_ovl, "alpha", a_st)
+                        if show_standby and self._standby_pixbuf is not None:
+                            _gst_set_property(self._standby_ovl, "pixbuf", self._standby_pixbuf)
+                        elif (not show_standby) and i == steps and self._blank_pixbuf is not None:
+                            _gst_set_property(self._standby_ovl, "pixbuf", self._blank_pixbuf)
+                if i < steps:
+                    time.sleep(step_s)
+
+        threading.Thread(target=_worker, name="bc-scene-fade", daemon=True).start()
+
     def _set_shield_locked_ops(self, enabled: bool, reason: str = "") -> str:
+        self._cancel_crossfade()
         with self._lock:
             prev = self.shield
             self.shield = bool(enabled)
@@ -1688,6 +1822,9 @@ class BroadcastMediaEngine:
             self._render_standby_pixbuf()
             self._render_hud_pixbuf()
             self._sync_layer_alphas()
+            if screen_attached:
+                show_scr = norm != "standby"
+                self._animate_scene_crossfade(show_screen=show_scr, show_standby=(not show_scr))
             self._notify()
             portal_state = "ATTACHED" if screen_attached else "NONE"
             return f"SCENE: {norm.upper()} (PORTAL={portal_state})\r\n"
@@ -1735,6 +1872,122 @@ class BroadcastMediaEngine:
             _gst_set_property(self._desk_vol, "volume", clamped)
         self._notify()
         return f"MIXER: DESKTOP GAIN {int(round(clamped * 100))}%\r\n"
+
+    def set_audio_dsp(self, *, enabled: Optional[bool] = None, hpf_hz: Optional[int] = None) -> str:
+        """Configure live GStreamer Broadcast Voice DSP (High-Pass Filter + Soft Compressor)."""
+        with self._lock:
+            if enabled is not None:
+                self.mic_dsp_enabled = bool(enabled)
+                self.cfg.mic_dsp_enabled = self.mic_dsp_enabled
+            if hpf_hz is not None:
+                hz = max(20, min(300, int(hpf_hz)))
+                self.mic_hpf_hz = hz
+                self.cfg.mic_hpf_hz = hz
+            dsp_on = self.mic_dsp_enabled
+            cutoff = float(self.mic_hpf_hz if dsp_on else 20.0)
+            ratio = 0.38 if dsp_on else 1.0
+        if self._mic_hpf is not None:
+            _gst_set_property(self._mic_hpf, "cutoff", cutoff)
+        if self._mic_dyn is not None:
+            _gst_set_property(self._mic_dyn, "ratio", ratio)
+        with self._cfg_lock:
+            save_config(self.cfg, self.config_dir)
+        self._notify()
+        return f"AUDIO DSP: {'ON' if dsp_on else 'BYPASS'} (HPF {int(cutoff)} Hz + Soft Comp)\r\n"
+
+    def list_devices(self) -> Dict[str, Any]:
+        devs = list_media_devices()
+        with self._lock:
+            devs["active_mic"] = self.cfg.mic_device
+            devs["active_desktop"] = self.cfg.desktop_monitor_device
+            devs["active_camera"] = self.cfg.camera_device
+        return devs
+
+    def set_media_devices(
+        self,
+        *,
+        mic_device: Optional[str] = None,
+        desktop_device: Optional[str] = None,
+        camera_device: Optional[str] = None,
+    ) -> str:
+        """Switch PipeWire microphone, desktop monitor, or V4L2 camera device live."""
+        cam_changed = False
+        changed_parts: List[str] = []
+        with self._pipe_op_lock:
+            with self._lock:
+                if mic_device is not None and str(mic_device).strip():
+                    self.cfg.mic_device = str(mic_device).strip()[:160]
+                    changed_parts.append(f"MIC={self.cfg.mic_device}")
+                if desktop_device is not None and str(desktop_device).strip():
+                    self.cfg.desktop_monitor_device = str(desktop_device).strip()[:160]
+                    changed_parts.append(f"DESK={self.cfg.desktop_monitor_device}")
+                if camera_device is not None and str(camera_device).strip():
+                    cdev = str(camera_device).strip()[:80]
+                    if not cdev.startswith("/dev/video"):
+                        raise ValueError("Camera device must be a /dev/video* path")
+                    if cdev != self.cfg.camera_device:
+                        cam_changed = True
+                    self.cfg.camera_device = cdev
+                    changed_parts.append(f"CAM={cdev}")
+                mic_dev = self.cfg.mic_device
+                desk_dev = self.cfg.desktop_monitor_device
+                cam_on = self.cam_on
+                shield = self.shield
+
+            if mic_device is not None and self._mic_src is not None:
+                try:
+                    _gst_set_state(self._mic_src, Gst.State.READY)
+                    self._mic_src.set_property("device", mic_dev)
+                    _gst_set_state(self._mic_src, Gst.State.PLAYING)
+                except Exception:
+                    pass
+            if desktop_device is not None and self._desk_src is not None:
+                try:
+                    _gst_set_state(self._desk_src, Gst.State.READY)
+                    self._desk_src.set_property("device", desk_dev)
+                    _gst_set_state(self._desk_src, Gst.State.PLAYING)
+                except Exception:
+                    pass
+            if cam_changed and cam_on and not shield:
+                self._stop_camera_pip()
+                self._start_camera_pip()
+
+        with self._cfg_lock:
+            save_config(self.cfg, self.config_dir)
+        self._notify()
+        return f"DEVICES UPDATED: {', '.join(changed_parts) or 'NO CHANGE'}\r\n"
+
+    def apply_cosmos_preset(self) -> str:
+        """1-Click Stream Cosmos Preset: broadcast overlay, DSP voice clarity, Upload title, and scene."""
+        with self._pipe_op_lock:
+            with self._lock:
+                self.overlay_text = "Cosmos  |  Blue Bloods & Red Bloods  |  Nuclide Research |||"
+                self.show_overlay = True
+                self.cfg.overlay_text = self.overlay_text
+                self.cfg.upload_stream_title = "Cosmos: Open Reality Live | Nuclide Research |||"
+                self.mic_on = True
+                self.desk_on = True
+                self.mic_dsp_enabled = True
+                self.mic_hpf_hz = 80
+                self.cfg.mic_dsp_enabled = True
+                self.cfg.mic_hpf_hz = 80
+                if self.shield:
+                    self.shield = False
+                    self.guard.reset_trip()
+                self._hide_screen_layer = False
+                self.scene = "screen_pip" if self.cam_on else ("fullscreen" if self.screen_attached else "standby")
+            self._apply_audio_mutes_props(mic_on=True, desk_on=True)
+            if self._mic_hpf is not None:
+                _gst_set_property(self._mic_hpf, "cutoff", 80.0)
+            if self._mic_dyn is not None:
+                _gst_set_property(self._mic_dyn, "ratio", 0.38)
+            self._render_shield_pixbuf()
+            self._render_hud_pixbuf()
+            self._sync_layer_alphas()
+        with self._cfg_lock:
+            save_config(self.cfg, self.config_dir)
+        self._notify()
+        return "PRESET ACTIVE: STREAM COSMOS (OVERLAY + VOICE DSP + UPLOAD TITLE READY)\r\n"
 
     def set_cam(self, on: bool) -> str:
         with self._pipe_op_lock:
@@ -2358,6 +2611,11 @@ class BroadcastMediaEngine:
             dropped = self.dropped_frames
             audio_peak = self.audio_peak_pct
             audio_peak_db = self.audio_peak_db
+            mic_peak = self.mic_peak_pct
+            mic_peak_db = self.mic_peak_db
+            desk_peak = self.desk_peak_pct
+            desk_peak_db = self.desk_peak_db
+            flv_dts_corr = self._flv_dts_corrections
             hist_fps = list(self._hist_fps)
             hist_kbps = list(self._hist_kbps)
             hist_audio = list(self._hist_audio)
@@ -2564,6 +2822,17 @@ class BroadcastMediaEngine:
             "last_clip_error": last_clip_error,
             "audio_peak": audio_peak,
             "audio_peak_db": round(audio_peak_db, 1),
+            "mic_peak": mic_peak,
+            "mic_peak_db": round(mic_peak_db, 1),
+            "desk_peak": desk_peak,
+            "desk_peak_db": round(desk_peak_db, 1),
+            "mic_dsp_enabled": self.mic_dsp_enabled,
+            "mic_hpf_hz": self.mic_hpf_hz,
+            "mic_device": self.cfg.mic_device,
+            "desktop_monitor_device": self.cfg.desktop_monitor_device,
+            "camera_device": self.cfg.camera_device,
+            "scene_crossfade_ms": self.scene_crossfade_ms,
+            "flv_dts_corrections": flv_dts_corr,
             "segments_sent": segments_sent,
             "retries": retries,
             "uptime_sec": uptime,

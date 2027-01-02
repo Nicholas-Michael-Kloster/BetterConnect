@@ -324,6 +324,7 @@
           <div class="section-head">
             <h3 class="section-title">Audio Console</h3>
             <div class="mini-actions">
+              <button id="btn-preset-cosmos" class="chip-btn" type="button" title="1-Click Stream Cosmos preset">Cosmos</button>
               <button id="btn-preset-all" class="chip-btn" type="button">All On</button>
               <button id="btn-preset-voice" class="chip-btn" type="button">Voice</button>
               <button id="btn-preset-silent" class="chip-btn" type="button">Silent</button>
@@ -342,9 +343,7 @@
               <progress id="prog-mic-gain" class="fader-fill" max="150" value="100" aria-hidden="true"></progress>
               <input id="rng-mic-gain" class="studio-range" type="range" min="0" max="150" value="100" aria-label="Microphone gain">
             </div>
-            <div class="fader-ticks" aria-hidden="true">
-              <span>0%</span><span>50%</span><span>100%</span><span>150%</span>
-            </div>
+            <progress id="vu-mic-fill" class="ch-vu-progress" max="100" value="0" aria-label="Microphone peak meter"></progress>
           </div>
 
           <div class="mixer-channel">
@@ -359,9 +358,21 @@
               <progress id="prog-desk-gain" class="fader-fill" max="150" value="100" aria-hidden="true"></progress>
               <input id="rng-desk-gain" class="studio-range" type="range" min="0" max="150" value="100" aria-label="Desktop audio gain">
             </div>
-            <div class="fader-ticks" aria-hidden="true">
-              <span>0%</span><span>50%</span><span>100%</span><span>150%</span>
-            </div>
+            <progress id="vu-desk-fill" class="ch-vu-progress" max="100" value="0" aria-label="Desktop audio peak meter"></progress>
+          </div>
+
+          <div class="dsp-row">
+            <label class="ch-toggle">
+              <input id="chk-mic-dsp" class="hw-switch" type="checkbox" checked>
+              <span class="ch-name">Voice DSP (80 Hz HPF + Comp)</span>
+            </label>
+            <button id="btn-refresh-devices" class="chip-btn" type="button">Devices</button>
+          </div>
+
+          <div id="device-routing-grid" class="device-routing-grid">
+            <select id="sel-mic-device" class="studio-select" aria-label="Microphone device"></select>
+            <select id="sel-desk-device" class="studio-select" aria-label="Desktop audio monitor device"></select>
+            <select id="sel-cam-device" class="studio-select" aria-label="Camera V4L2 device"></select>
           </div>
 
           <div class="vu-card">
